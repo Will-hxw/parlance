@@ -38,13 +38,13 @@
     "extra_headers": {}
   },
   "llm_vision": {
-    "provider": "openai",
+    "provider": "deepseek",
     "protocol": "openai",
-    "base_url": "https://api.openai.com/v1",
+    "base_url": "https://api.deepseek.com",
     "api_key": "",
-    "model": "gpt-6.2-sol",
+    "model": "deepseek-flash",
     "temperature": 0.25,
-    "timeout_sec": 90.0,
+    "timeout_sec": 60.0,
     "max_tokens": 4096,
     "extra_headers": {}
   },

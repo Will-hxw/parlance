@@ -78,11 +78,11 @@ pnpm build
     "model": "deepseek-v4-pro"
   },
   "llm_vision": {
-    "provider": "openai",
+    "provider": "deepseek",
     "protocol": "openai",
-    "base_url": "https://api.openai.com/v1",
+    "base_url": "https://api.deepseek.com",
     "api_key": "YOUR_API_KEY",
-    "model": "gpt-6.2-sol"
+    "model": "deepseek-flash"
   },
   "llm_audio": {
     "provider": "dashscope_qwen",

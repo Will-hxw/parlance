@@ -234,8 +234,38 @@ class LLMRouter:
         }
         if "omni" in slot.model.lower():
             payload["modalities"] = ["text"]
+        if "deepseek" in slot.model.lower() and "deepseek.com" in slot.base_url.lower():
+            payload["thinking"] = {"type": "disabled"}
+
         async with self._build_client(slot.timeout_sec) as client:
             async with client.stream("POST", endpoint, headers=headers, json=payload) as r:
+                if r.status_code == 400 and "thinking" in payload:
+                    body = await r.aread()
+                    if "thinking" in body.decode("utf-8", errors="replace").lower():
+                        payload.pop("thinking", None)
+                        async with client.stream("POST", endpoint, headers=headers, json=payload) as r2:
+                            if r2.status_code >= 400:
+                                body2 = await r2.aread()
+                                raise _classify_http_error(r2.status_code, body2.decode("utf-8", errors="replace"))
+                            async for line in r2.aiter_lines():
+                                if not line or not line.startswith("data:"):
+                                    continue
+                                data_str = line[5:].strip()
+                                if data_str == "[DONE]":
+                                    break
+                                try:
+                                    chunk = json.loads(data_str)
+                                except json.JSONDecodeError:
+                                    continue
+                                choices = chunk.get("choices") or []
+                                if not choices:
+                                    continue
+                                delta = choices[0].get("delta") or {}
+                                text_part = delta.get("content")
+                                if text_part:
+                                    yield text_part
+                        return
+                    raise _classify_http_error(r.status_code, body.decode("utf-8", errors="replace"))
                 if r.status_code >= 400:
                     body = await r.aread()
                     raise _classify_http_error(r.status_code, body.decode("utf-8", errors="replace"))
@@ -282,11 +312,16 @@ class LLMRouter:
         }
         if "omni" in slot.model.lower():
             payload["modalities"] = ["text"]
+        if "deepseek" in slot.model.lower() and "deepseek.com" in slot.base_url.lower():
+            payload["thinking"] = {"type": "disabled"}
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
 
         async with self._build_client(slot.timeout_sec) as client:
             r = await client.post(endpoint, headers=headers, json=payload)
+            if r.status_code == 400 and "thinking" in payload and "thinking" in r.text.lower():
+                payload.pop("thinking", None)
+                r = await client.post(endpoint, headers=headers, json=payload)
             # Some providers/models (e.g. certain multimodal endpoints) reject response_format
             if r.status_code == 400 and json_mode and "response_format" in r.text.lower():
                 payload.pop("response_format", None)

@@ -90,6 +90,22 @@ async def api_generate_review(meeting_id: str):
         raise HTTPException(status_code=400, detail=f"生成深度复盘失败：{exc}")
 
 
+@router.post("/meetings/{meeting_id}/review/stream")
+async def api_stream_review(meeting_id: str):
+    c = get_container()
+    if not c.repo.get_meeting(meeting_id):
+        raise HTTPException(status_code=404, detail="会议不存在")
+
+    async def event_gen():
+        try:
+            async for evt in c.session_mgr.reviewer.stream_review(meeting_id):
+                yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
+        except Exception as exc:
+            yield f"data: {json.dumps({'type': 'error', 'message': f'生成复盘失败：{exc}'}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(event_gen(), media_type="text/event-stream")
+
+
 @router.get("/meetings/{meeting_id}/export")
 def api_export_meeting(meeting_id: str, format: str = "md"):
     c = get_container()

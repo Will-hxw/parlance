@@ -8,9 +8,9 @@ import { SelectPicker } from './SelectPicker';
 type SlotKey = 'llm_refine' | 'llm_advisor' | 'llm_vision' | 'llm_audio';
 
 const SLOT_META: { key: SlotKey; title: string; hint: string }[] = [
-  { key: 'llm_refine', title: '1. 纠偏意译', hint: '左列时间线 · 推荐 deepseek-flash / deepseek-v4-pro' },
+  { key: 'llm_refine', title: '1. 纠偏意译', hint: '左列时间线 · 推荐 deepseek-flash' },
   { key: 'llm_advisor', title: '2. 参谋复盘', hint: '中列参谋脉络复盘 · 推荐 deepseek-v4-pro' },
-  { key: 'llm_vision', title: '3. 对话与看图', hint: '右列对话与贴图 · 推荐 gpt-6.2-sol / gpt-6.1-terra' },
+  { key: 'llm_vision', title: '3. 对话与看图', hint: '右列对话与贴图 · 推荐 deepseek-flash（原生看图）' },
   { key: 'llm_audio', title: '4. 原声重听', hint: '单句 WAV 复核 · 推荐 qwen3.5-omni-plus' },
 ];
 
@@ -57,7 +57,7 @@ export const SettingsModal: React.FC = () => {
     });
   };
 
-  const cloneRefineToAdvisor = () => {
+  const cloneRefineToAdvisorAndVision = () => {
     const src = draft.llm_refine;
     setDraft({
       ...draft,
@@ -68,8 +68,16 @@ export const SettingsModal: React.FC = () => {
         base_url: src.base_url,
         api_key: src.api_key,
       },
+      llm_vision: {
+        ...draft.llm_vision,
+        provider: src.provider,
+        protocol: src.protocol,
+        base_url: src.base_url,
+        api_key: src.api_key,
+        model: src.model,
+      },
     });
-    pushToast('info', '已复用 Key 到槽位 2');
+    pushToast('info', '已复用 Key 到槽位 2 与槽位 3');
   };
 
   const handleTestSTT = async () => {
@@ -278,10 +286,10 @@ export const SettingsModal: React.FC = () => {
             <div className="space-y-3">
               <div className="flex justify-end">
                 <button
-                  onClick={cloneRefineToAdvisor}
+                  onClick={cloneRefineToAdvisorAndVision}
                   className="tactile btn-surface inline-flex h-8 items-center gap-1 rounded-[10px] px-3 text-[12px] font-medium"
                 >
-                  <Copy size={12} /> 复用槽位 1 Key 到槽位 2
+                  <Copy size={12} /> 复用槽位 1 Key 到槽位 2/3
                 </button>
               </div>
 

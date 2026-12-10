@@ -24,6 +24,7 @@ export const AdvisorPanel: React.FC = () => {
   const [advisorBusy, setAdvisorBusy] = useState(false);
   const [digestBusy, setDigestBusy] = useState(false);
   const [reviewBusy, setReviewBusy] = useState(false);
+  const [streamingReview, setStreamingReview] = useState('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   if (!meeting) return null;
@@ -69,9 +70,21 @@ export const AdvisorPanel: React.FC = () => {
 
   const handleGenerateReview = async () => {
     setReviewBusy(true);
+    setStreamingReview('');
     try {
-      const res = await api.generateReview(meeting.id);
-      setMeeting({ ...meeting, review_markdown: res.review_markdown });
+      let acc = '';
+      await api.streamReview(meeting.id, (evt) => {
+        if (evt.type === 'delta') {
+          acc += String(evt.text || '');
+          setStreamingReview(acc);
+        } else if (evt.type === 'done') {
+          const finalMd = String(evt.review_markdown || acc);
+          setStreamingReview('');
+          setMeeting({ ...meeting, review_markdown: finalMd });
+        } else if (evt.type === 'error') {
+          pushToast('error', String(evt.message || '生成复盘失败'));
+        }
+      });
     } catch (err) {
       pushToast('error', (err as Error).message);
     } finally {
@@ -387,12 +400,24 @@ export const AdvisorPanel: React.FC = () => {
               </a>
             </div>
 
-            {meeting.review_markdown ? (
+            {streamingReview || meeting.review_markdown ? (
               <div
                 className="prose-editorial rounded-[16px] p-4"
-                style={{ background: 'var(--surface)' }}
-                dangerouslySetInnerHTML={{ __html: renderMarkdownHtml(meeting.review_markdown) }}
+                style={{
+                  background: streamingReview ? 'var(--selected-fill)' : 'var(--surface)',
+                }}
+                dangerouslySetInnerHTML={{
+                  __html: renderMarkdownHtml(streamingReview || meeting.review_markdown),
+                }}
               />
+            ) : reviewBusy ? (
+              <div
+                className="flex items-center justify-center gap-2 rounded-[16px] p-7 text-[13px]"
+                style={{ background: 'var(--selected-fill)', color: 'var(--selected-ink)' }}
+              >
+                <Loader2 size={14} className="animate-spin" />
+                <span>正在整理复盘...</span>
+              </div>
             ) : (
               <div
                 className="rounded-[16px] p-7 text-center text-[13px]"

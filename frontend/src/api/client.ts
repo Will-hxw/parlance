@@ -228,6 +228,36 @@ export const api = {
     request<{ review_markdown: string }>(`/api/meetings/${id}/review/generate`, {
       method: 'POST',
     }),
+  async streamReview(
+    meetingId: string,
+    onEvent: (evt: { type: string; [key: string]: unknown }) => void
+  ): Promise<void> {
+    const res = await fetch(`/api/meetings/${meetingId}/review/stream`, {
+      method: 'POST',
+    });
+    if (!res.ok || !res.body) {
+      throw new Error(`生成复盘失败 (HTTP ${res.status})`);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split('\n\n');
+      buffer = parts.pop() || '';
+      for (const block of parts) {
+        const line = block.trim();
+        if (!line.startsWith('data:')) continue;
+        try {
+          onEvent(JSON.parse(line.slice(5).trim()));
+        } catch {
+          // ignore partial parse
+        }
+      }
+    }
+  },
 
   // Streaming copilot chat over SSE
   async streamChat(

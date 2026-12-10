@@ -5,10 +5,10 @@ import { api } from '../api/client';
 import { useMeetingStore } from '../stores/meetingStore';
 
 const QUICK_CAPSULES = [
-  { label: '拟英文', prompt: '请把我的想法译成委婉自然的会议英文：' },
-  { label: '近5分钟', prompt: '用 3 条要点总结近 5 分钟的核心态度与结论。' },
-  { label: '找漏洞', prompt: '指出刚才论述的隐含前提、边界条件或与背景资料冲突之处。' },
-  { label: '核资料', prompt: '核对刚才的观点与已上传资料的数据结论是否一致，注明页码。' },
+  { label: '拟英文', prompt: '帮我把这段意思说成自然口语的会议英文：' },
+  { label: '近5分钟', prompt: '用大白话 3 条讲清刚这 5 分钟到底聊了啥、结论是啥。' },
+  { label: '找漏洞', prompt: '直接挑刺：刚才说的哪块有隐藏前提、漏洞，或者跟我们资料对不上？' },
+  { label: '核资料', prompt: '拿我们上传的资料对一下刚才说的数和结论，有出入直接指出来并标页码。' },
 ];
 
 function renderMarkdownHtml(md: string): string {
@@ -85,7 +85,7 @@ export const ChatColumn: React.FC = () => {
   const activeModel =
     (settings?.llm_vision?.has_api_key || settings?.llm_vision?.api_key
       ? settings?.llm_vision?.model
-      : settings?.llm_advisor?.model) || 'gpt-6.2-sol';
+      : settings?.llm_advisor?.model) || 'deepseek-flash';
 
   const uploadImageFile = async (file: File) => {
     setUploadingImage(true);

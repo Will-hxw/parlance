@@ -275,12 +275,12 @@ class AppSettings(BaseModel):
     )
     llm_vision: LLMSlotConfig = Field(
         default_factory=lambda: LLMSlotConfig(
-            provider="openai",
+            provider="deepseek",
             protocol="openai",
-            base_url="https://api.openai.com/v1",
-            model="gpt-6.2-sol",
+            base_url="https://api.deepseek.com",
+            model="deepseek-flash",
             temperature=0.25,
-            timeout_sec=90.0,
+            timeout_sec=60.0,
             max_tokens=4096,
         )
     )

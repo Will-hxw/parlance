@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from typing import Any
+from typing import Any, AsyncIterator
 
 from app.context.memory import ROLE_LABELS, ContextAssembler, format_timestamp_ms
 from app.db.repository import MeetingRepository
@@ -71,11 +71,72 @@ class MeetingReviewer:
             transcript_excerpt="\n".join(transcript_lines),
             glossary_text="\n".join(glossary_lines),
         )
-        resp = await self.llm_router.complete("llm_advisor", messages, max_tokens=8192)
+        resp = await self.llm_router.complete("llm_advisor", messages, max_tokens=4096)
         self.repo.add_meeting_cost(meeting_id, resp.usage.estimated_cost_usd)
         md = resp.content.strip()
         self.repo.update_meeting(meeting_id, review_markdown=md)
         return md
+
+    async def stream_review(self, meeting_id: str) -> AsyncIterator[dict[str, Any]]:
+        """Stream post-meeting review Markdown incrementally via SSE and persist on completion."""
+        meeting = self.repo.get_meeting(meeting_id)
+        if not meeting:
+            raise ValueError("会议不存在")
+
+        ctx = self.assembler.assemble(meeting_id, recent_limit=20)
+        speakers = {s["id"]: s for s in self.repo.list_speakers(meeting_id)}
+        utts = self.repo.list_utterances(meeting_id)
+        cards = self.repo.list_advisor_cards(meeting_id)
+        glossary = self.repo.list_glossary(meeting_id, enabled_only=True)
+
+        starred_lines: list[str] = []
+        transcript_lines: list[str] = []
+        for u in utts:
+            sp = speakers.get(u["speaker_id"], {})
+            ts = format_timestamp_ms(int(u.get("start_ms", 0)))
+            line = (
+                f"[{ts}] {sp.get('display_name', 'Speaker')}: {u.get('corrected_text', '')}\n"
+                f"  译: {u.get('semantic_translation', '')}"
+            )
+            transcript_lines.append(line)
+            if u.get("is_starred"):
+                starred_lines.append(line)
+
+        advisor_lines = [
+            f"- [{c.get('topic_tag', '')}] {c.get('insight_zh', '')}"
+            for c in cards[:15]
+        ]
+        glossary_lines = [
+            f"- {g['source_term']} => {g.get('target_term', '')} ({g.get('note', '')})"
+            for g in glossary
+        ]
+
+        slot = self.llm_router.get_slot("llm_advisor")
+        if not slot.api_key.strip():
+            md = self._build_offline_review_markdown(meeting, utts, speakers, cards, glossary)
+            self.repo.update_meeting(meeting_id, review_markdown=md)
+            yield {"type": "delta", "text": md}
+            yield {"type": "done", "review_markdown": md}
+            return
+
+        messages = build_post_meeting_review_messages(
+            l1_static_anchor=ctx.l1_static_anchor,
+            latest_digest_text=ctx.l2_rolling_digest,
+            starred_text="\n".join(starred_lines),
+            advisor_highlights="\n".join(advisor_lines),
+            transcript_excerpt="\n".join(transcript_lines),
+            glossary_text="\n".join(glossary_lines),
+        )
+        chunks: list[str] = []
+        async for delta in self.llm_router.stream_chat("llm_advisor", messages, max_tokens=4096):
+            chunks.append(delta)
+            yield {"type": "delta", "text": delta}
+
+        md = "".join(chunks).strip()
+        if not md:
+            raise ValueError("模型未返回复盘内容，请检查槽位 2 配置")
+        self.repo.update_meeting(meeting_id, review_markdown=md)
+        yield {"type": "done", "review_markdown": md}
 
     def export_markdown(self, meeting_id: str) -> str:
         snap = self.repo.get_meeting_snapshot(meeting_id)
