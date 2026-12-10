@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
 from typing import Any, Literal
 
 from fastapi import APIRouter
@@ -98,4 +100,22 @@ def api_get_debug_logs(limit: int = 200, level: str | None = None):
 @router.post("/debug/logs/clear")
 def api_clear_debug_logs():
     log_bus.clear()
+    return {"ok": True}
+
+
+@router.post("/system/shutdown")
+async def api_shutdown_system():
+    """Gracefully stop active recordings, flush SQLite/WAV, and terminate the local backend process."""
+    c = get_container()
+
+    async def _delayed_exit():
+        await asyncio.sleep(0.35)
+        try:
+            await c.session_mgr.shutdown()
+            c.db.close()
+        except Exception:
+            pass
+        os._exit(0)
+
+    asyncio.create_task(_delayed_exit())
     return {"ok": True}

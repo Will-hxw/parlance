@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ChevronDown, ChevronUp, RefreshCw, Trash2 } from 'lucide-react';
+import { ChevronDown, ChevronUp, Power, RefreshCw, Trash2 } from 'lucide-react';
 import { api } from '../api/client';
 import { useMeetingStore } from '../stores/meetingStore';
 import type { DebugLogEntry } from '../types/meeting';
@@ -12,8 +12,19 @@ function formatTimer(sec: number): string {
 }
 
 export const DebugDrawer: React.FC = () => {
-  const { recordingSec, showDebugDrawer, toggleDebugDrawer } = useMeetingStore();
+  const { recordingSec, showDebugDrawer, toggleDebugDrawer, pushToast } = useMeetingStore();
   const [logs, setLogs] = useState<DebugLogEntry[]>([]);
+
+  const handleShutdown = async () => {
+    if (!window.confirm('确认彻底退出 Parlance 后台服务？')) return;
+    try {
+      await fetch('/api/system/shutdown', { method: 'POST' });
+      pushToast('info', '服务已停止，可以关闭窗口');
+      window.setTimeout(() => window.close(), 350);
+    } catch {
+      pushToast('error', '退出请求失败');
+    }
+  };
 
   const fetchLogs = async () => {
     try {
@@ -93,14 +104,25 @@ export const DebugDrawer: React.FC = () => {
         style={{ color: 'var(--ink-muted)' }}
       >
         <span>{formatTimer(recordingSec)}</span>
-        <button
-          onClick={() => toggleDebugDrawer()}
-          className="tactile flex items-center gap-1 bg-transparent hover:text-[var(--ink-primary)]"
-          style={{ color: 'var(--ink-muted)' }}
-        >
-          <span>日志</span>
-          {showDebugDrawer ? <ChevronDown size={11} /> : <ChevronUp size={11} />}
-        </button>
+        <div className="flex items-center gap-3">
+          <button
+            onClick={() => toggleDebugDrawer()}
+            className="tactile flex items-center gap-1 bg-transparent hover:text-[var(--ink-primary)]"
+            style={{ color: 'var(--ink-muted)' }}
+          >
+            <span>日志</span>
+            {showDebugDrawer ? <ChevronDown size={11} /> : <ChevronUp size={11} />}
+          </button>
+          <button
+            onClick={handleShutdown}
+            title="彻底退出后台服务"
+            className="tactile flex items-center gap-1 bg-transparent hover:text-[var(--wrong-ink)]"
+            style={{ color: 'var(--ink-muted)' }}
+          >
+            <Power size={11} />
+            <span>退出</span>
+          </button>
+        </div>
       </div>
     </footer>
   );
