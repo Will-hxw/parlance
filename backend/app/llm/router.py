@@ -109,6 +109,7 @@ class LLMRouter:
         max_tokens: int | None = None,
         slot_override: LLMSlotConfig | None = None,
         retries: int = 2,
+        fast_ping: bool = False,
     ) -> LLMResponse:
         slot = slot_override or self.get_slot(slot_name)
         if not slot.api_key.strip():
@@ -134,6 +135,7 @@ class LLMRouter:
                         temperature=temperature,
                         max_tokens=max_tokens,
                         slot_name=slot_name,
+                        fast_ping=fast_ping,
                     )
                 resp.latency_ms = int((time.perf_counter() - t0) * 1000)
                 return resp
@@ -206,20 +208,27 @@ class LLMRouter:
             return parsed, resp2
 
     def _apply_deepseek_thinking_policy(
-        self, payload: dict[str, Any], slot: LLMSlotConfig, slot_name: SlotName
+        self,
+        payload: dict[str, Any],
+        slot: LLMSlotConfig,
+        slot_name: SlotName,
+        *,
+        fast_ping: bool = False,
     ) -> None:
         """
-        Smart thinking balance for DeepSeek official API:
-          - Slot 1 (llm_refine): disable thinking for instant ~2s real-time colloquial translation
-          - Slot 2 (llm_advisor) & Slot 3 (llm_vision): keep thinking enabled with reasoning_effort='low'
-            for strong analytical depth at fast speed (~5s Flash / ~18-22s V4 Pro)
+        Enable high-effort reasoning on all DeepSeek official slots for maximum quality,
+        except lightweight connectivity pings (test_slot).
         """
         if "deepseek" not in slot.model.lower() or "deepseek.com" not in slot.base_url.lower():
             return
-        if slot_name == "llm_refine":
+        if fast_ping:
             payload["thinking"] = {"type": "disabled"}
-        else:
-            payload["reasoning_effort"] = "low"
+            return
+        payload["reasoning_effort"] = "high"
+        # Ensure generous token headroom so high-effort reasoning never truncates the final output
+        min_tokens = 4096 if slot_name == "llm_refine" else 6144
+        if int(payload.get("max_tokens") or 0) < min_tokens:
+            payload["max_tokens"] = min_tokens
 
     async def stream_chat_events(
         self,
@@ -326,6 +335,7 @@ class LLMRouter:
         temperature: float | None,
         max_tokens: int | None,
         slot_name: SlotName = "llm_refine",
+        fast_ping: bool = False,
     ) -> LLMResponse:
         endpoint = _normalize_openai_endpoint(slot.base_url)
         headers = {
@@ -341,7 +351,7 @@ class LLMRouter:
         }
         if "omni" in slot.model.lower():
             payload["modalities"] = ["text"]
-        self._apply_deepseek_thinking_policy(payload, slot, slot_name)
+        self._apply_deepseek_thinking_policy(payload, slot, slot_name, fast_ping=fast_ping)
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
 
@@ -620,6 +630,7 @@ class LLMRouter:
                 max_tokens=512,
                 slot_override=slot,
                 retries=0,
+                fast_ping=True,
             )
             ms = int((time.perf_counter() - t0) * 1000)
             return {

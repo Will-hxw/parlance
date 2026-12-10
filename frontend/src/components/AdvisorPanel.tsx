@@ -247,10 +247,10 @@ export const AdvisorPanel: React.FC = () => {
               advisorCards.map((card) => (
                 <article
                   key={card.id}
-                  className="rounded-[16px] p-4"
+                  className="rounded-[16px] p-[18px]"
                   style={{ background: 'var(--surface)' }}
                 >
-                  <div className="mb-2.5 flex items-center justify-between gap-2">
+                  <div className="mb-3 flex items-center justify-between gap-2">
                     <span
                       className="truncate rounded-[8px] px-2 py-0.5 text-[11.5px] font-semibold"
                       style={{ background: 'var(--selected-fill)', color: 'var(--selected-ink)' }}
@@ -271,25 +271,34 @@ export const AdvisorPanel: React.FC = () => {
                     </button>
                   </div>
 
-                  <p className="text-[13.5px] leading-[1.68]" style={{ color: 'var(--ink-primary)' }}>
+                  <p className="text-[14px] leading-[1.78]" style={{ color: 'var(--ink-primary)' }}>
                     {card.insight_zh}
                   </p>
 
                   {card.questions && card.questions.length > 0 && (
-                    <div className="mt-3.5 space-y-2.5">
+                    <div className="mt-4 space-y-3">
+                      <div
+                        className="text-[11px] font-medium tracking-wide"
+                        style={{ color: 'var(--ink-muted)' }}
+                      >
+                        建议追问
+                      </div>
                       {card.questions.map((q, idx) => {
                         const copyId = `${card.id}-${idx}`;
                         return (
                           <div key={copyId} className="space-y-1.5">
-                            <p className="text-[12px] font-medium leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
+                            <p
+                              className="text-[12.5px] leading-[1.65]"
+                              style={{ color: 'var(--ink-secondary)' }}
+                            >
                               {idx + 1}. {q.angle_zh}
                             </p>
                             <div
-                              className="relative rounded-[12px] py-2.5 pl-3 pr-9"
+                              className="relative rounded-[12px] py-3 pl-3.5 pr-10"
                               style={{ background: 'var(--bg-canvas)' }}
                             >
                               <p
-                                className="text-[14px] font-medium leading-[1.55]"
+                                className="text-[14px] font-medium leading-[1.62]"
                                 style={{ color: 'var(--ink-primary)' }}
                               >
                                 “{q.speakable_en}”
@@ -297,7 +306,7 @@ export const AdvisorPanel: React.FC = () => {
                               <button
                                 onClick={() => handleCopyText(copyId, q.speakable_en)}
                                 title="复制"
-                                className="tactile absolute right-2 top-2 rounded-[8px] bg-transparent p-1.5 hover:bg-[var(--surface)]"
+                                className="tactile absolute right-2 top-2.5 rounded-[8px] bg-transparent p-1.5 hover:bg-[var(--surface)]"
                                 style={{ color: 'var(--ink-muted)' }}
                               >
                                 {copiedKey === copyId ? (
@@ -314,15 +323,21 @@ export const AdvisorPanel: React.FC = () => {
                   )}
 
                   {card.perspective_zh && (
-                    <p
-                      className="mt-3 pt-2.5 text-[12px] leading-[1.6]"
+                    <div
+                      className="mt-4 pt-3 text-[12.5px] leading-[1.72]"
                       style={{
                         color: 'var(--ink-secondary)',
                         borderTop: '1px solid var(--divider)',
                       }}
                     >
+                      <span
+                        className="mr-1.5 font-semibold"
+                        style={{ color: 'var(--ink-muted)' }}
+                      >
+                        补充
+                      </span>
                       {card.perspective_zh}
-                    </p>
+                    </div>
                   )}
                 </article>
               ))
@@ -346,10 +361,14 @@ export const AdvisorPanel: React.FC = () => {
                 </p>
               </div>
             ) : (
-              <div className="space-y-4 rounded-[16px] p-4" style={{ background: 'var(--surface)' }}>
-                <div>
+              <div className="space-y-5 rounded-[16px] p-[18px]" style={{ background: 'var(--surface)' }}>
+                {/* Main Thread Header */}
+                <div
+                  className="pb-3.5"
+                  style={{ borderBottom: '1px solid var(--divider)' }}
+                >
                   <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                    <span>当前议题</span>
+                    <span>会议主线</span>
                     <span className="font-mono-meta">
                       {latestDigest.covered_end_ms !== undefined && latestDigest.covered_end_ms !== null
                         ? `至 ${formatRecTime(latestDigest.covered_end_ms)} · `
@@ -357,75 +376,139 @@ export const AdvisorPanel: React.FC = () => {
                       v{latestDigest.version}
                     </span>
                   </div>
-                  <p className="mt-1 text-[14.5px] font-semibold leading-snug" style={{ color: 'var(--ink-primary)' }}>
+                  <p className="mt-1.5 text-[15px] font-semibold leading-[1.45]" style={{ color: 'var(--ink-primary)' }}>
                     {latestDigest.current_topic}
                   </p>
                 </div>
 
+                {/* Chronological Logic Flow (no Speaker 1/2 stacking) */}
                 {latestDigest.key_points.length > 0 && (
-                  <div className="space-y-1.5">
-                    <div className="text-[11.5px] font-medium" style={{ color: 'var(--ink-muted)' }}>
-                      要点
-                    </div>
-                    {latestDigest.key_points.map((kp, i) => (
-                      <div
-                        key={i}
-                        className="rounded-[12px] px-3 py-2 text-[13px] leading-relaxed"
-                        style={{ background: 'var(--bg-canvas)' }}
-                      >
-                        {kp.speaker && <strong className="mr-1 font-semibold">{kp.speaker}：</strong>}
-                        <span style={{ color: 'var(--ink-body)' }}>{kp.point}</span>
-                      </div>
-                    ))}
+                  <div className="relative space-y-4 pl-4">
+                    <div
+                      className="absolute bottom-2 left-[5px] top-2 w-[1.5px] rounded-full"
+                      style={{ background: 'var(--progress-track)' }}
+                    />
+                    {latestDigest.key_points.map((kp, i) => {
+                      const isStructured = Boolean(kp.title);
+                      return (
+                        <div key={i} className="relative">
+                          <span
+                            className="absolute -left-[15px] top-[6px] h-[9px] w-[9px] rounded-full"
+                            style={{
+                              background:
+                                i === latestDigest.key_points.length - 1
+                                  ? 'var(--selected-badge)'
+                                  : 'var(--ink-muted)',
+                              boxShadow: '0 0 0 3px var(--surface)',
+                            }}
+                          />
+                          {isStructured ? (
+                            <div className="space-y-1.5">
+                              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                                {kp.stage && (
+                                  <span
+                                    className="font-mono-meta text-[11px]"
+                                    style={{ color: 'var(--ink-muted)' }}
+                                  >
+                                    {kp.stage}
+                                  </span>
+                                )}
+                                <h4
+                                  className="m-0 text-[13.5px] font-semibold leading-snug"
+                                  style={{ color: 'var(--ink-primary)' }}
+                                >
+                                  {kp.title}
+                                </h4>
+                              </div>
+                              {kp.summary && (
+                                <p
+                                  className="m-0 text-[13px] leading-[1.72]"
+                                  style={{ color: 'var(--ink-body)' }}
+                                >
+                                  {kp.summary}
+                                </p>
+                              )}
+                              {kp.points && kp.points.length > 0 && (
+                                <ul
+                                  className="m-0 list-none space-y-1 pt-0.5 pl-0 text-[12.5px] leading-[1.68]"
+                                  style={{ color: 'var(--ink-secondary)' }}
+                                >
+                                  {kp.points.map((pt, pi) => (
+                                    <li key={pi} className="flex items-start gap-1.5">
+                                      <span className="mt-[2px] shrink-0 opacity-50">·</span>
+                                      <span>{pt}</span>
+                                    </li>
+                                  ))}
+                                </ul>
+                              )}
+                            </div>
+                          ) : (
+                            <p
+                              className="m-0 text-[13px] leading-[1.72]"
+                              style={{ color: 'var(--ink-body)' }}
+                            >
+                              {kp.point}
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
 
-                <div className="grid grid-cols-1 gap-2.5">
-                  <div className="rounded-[12px] p-3" style={{ background: 'var(--correct-fill)' }}>
-                    <div className="mb-1 text-[11.5px] font-semibold" style={{ color: 'var(--correct-ink)' }}>
-                      共识
-                    </div>
-                    <ul className="m-0 list-none space-y-1 p-0 text-[12.5px]" style={{ color: 'var(--ink-body)' }}>
-                      {latestDigest.consensus.length ? (
-                        latestDigest.consensus.map((c, i) => <li key={i}>• {c}</li>)
-                      ) : (
-                        <li style={{ color: 'var(--ink-muted)' }}>—</li>
-                      )}
-                    </ul>
-                  </div>
+                {/* Compact Consensus / Open Questions / Actions (only render non-empty sections) */}
+                {(latestDigest.consensus.length > 0 || latestDigest.open_questions.length > 0) && (
+                  <div className="grid grid-cols-1 gap-2.5 pt-1">
+                    {latestDigest.consensus.length > 0 && (
+                      <div className="rounded-[12px] p-3" style={{ background: 'var(--correct-fill)' }}>
+                        <div className="mb-1.5 text-[11.5px] font-semibold" style={{ color: 'var(--correct-ink)' }}>
+                          已达成共识
+                        </div>
+                        <ul className="m-0 list-none space-y-1.5 p-0 text-[12.5px] leading-[1.65]" style={{ color: 'var(--ink-body)' }}>
+                          {latestDigest.consensus.map((c, i) => (
+                            <li key={i}>• {c}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
 
-                  <div className="rounded-[12px] p-3" style={{ background: 'var(--missed-fill)' }}>
-                    <div className="mb-1 text-[11.5px] font-semibold" style={{ color: 'var(--missed-ink)' }}>
-                      待确认
-                    </div>
-                    <ul className="m-0 list-none space-y-1 p-0 text-[12.5px]" style={{ color: 'var(--ink-body)' }}>
-                      {latestDigest.open_questions.length ? (
-                        latestDigest.open_questions.map((q, i) => <li key={i}>• {q}</li>)
-                      ) : (
-                        <li style={{ color: 'var(--ink-muted)' }}>—</li>
-                      )}
-                    </ul>
+                    {latestDigest.open_questions.length > 0 && (
+                      <div className="rounded-[12px] p-3" style={{ background: 'var(--missed-fill)' }}>
+                        <div className="mb-1.5 text-[11.5px] font-semibold" style={{ color: 'var(--missed-ink)' }}>
+                          待确认
+                        </div>
+                        <ul className="m-0 list-none space-y-1.5 p-0 text-[12.5px] leading-[1.65]" style={{ color: 'var(--ink-body)' }}>
+                          {latestDigest.open_questions.map((q, i) => (
+                            <li key={i}>• {q}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
                   </div>
-                </div>
+                )}
 
                 {latestDigest.action_items.length > 0 && (
                   <div className="space-y-1.5">
                     <div className="text-[11.5px] font-medium" style={{ color: 'var(--ink-muted)' }}>
-                      待办
+                      下一步待办
                     </div>
                     {latestDigest.action_items.map((a, i) => (
                       <div
                         key={i}
-                        className="flex items-start justify-between gap-2 rounded-[12px] px-3 py-2 text-[12.5px]"
+                        className="flex items-start justify-between gap-2 rounded-[12px] px-3 py-2.5 text-[12.5px] leading-[1.6]"
                         style={{ background: 'var(--bg-canvas)' }}
                       >
                         <span>
-                          <strong className="mr-1 font-semibold">{a.owner}：</strong>
+                          {a.owner && a.owner !== '待定' && (
+                            <strong className="mr-1 font-semibold">{a.owner}：</strong>
+                          )}
                           {a.task}
                         </span>
-                        <span className="font-mono-meta shrink-0 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                          {a.deadline}
-                        </span>
+                        {a.deadline && a.deadline !== '待定' && (
+                          <span className="font-mono-meta shrink-0 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                            {a.deadline}
+                          </span>
+                        )}
                       </div>
                     ))}
                   </div>

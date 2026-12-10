@@ -236,9 +236,24 @@ class MeetingAdvisorEngine:
                 last_utterance_seq=max_seq,
                 current_topic="128K 长上下文 KV Cache 量化与大 Batch LoRA 微调稳定性",
                 key_points=[
-                    {"speaker": "专家", "point": "超过 64K 后单用 LoRA 表现下降；INT4 KV Cache 量化必须保留开头 Sink Tokens 为 FP16 否则困惑度飙升"},
-                    {"speaker": "我方团队", "point": "32K 内 INT4 量化稳定，但 Batch Size=128 微调在 300 步出现 Loss 毛刺"},
-                    {"speaker": "专家", "point": "大 Batch 微调需将 Gradient Clipping 收紧至 0.5 并拉长学习率 Warmup"},
+                    {
+                        "stage": "00:00–00:24",
+                        "title": "64K 以上长上下文量化容易掉点",
+                        "summary": "讨论长度从 32K 拉到 128K 时，单纯用 LoRA 加 INT4 KV 缓存量化会导致检索困惑度明显上升。",
+                        "points": [
+                            "32K 内 INT4 量化表现稳定，但不能直接外推到 128K",
+                            "开头几个 Sink Tokens 必须保留 FP16 精度，才能稳住整体分布",
+                        ],
+                    },
+                    {
+                        "stage": "00:25–00:45",
+                        "title": "大 Batch 微调稳定性与下周验证计划",
+                        "summary": "针对 Batch Size 128 在 300 步出现 Loss 毛刺的问题，明确了收敛参数和下周对照实验方向。",
+                        "points": [
+                            "将 Gradient Clipping 收紧至 0.5 并适当拉长 Warmup",
+                            "下周跑通 FP16 Sink Tokens + 0.5 梯度裁剪的 128K 对照实验",
+                        ],
+                    },
                 ],
                 consensus=["128K 量化需采用 FP16 Sink Tokens 混合精度策略", "大 Batch 训练采用 0.5 梯度裁剪阈值"],
                 open_questions=["FP16 Sink Tokens 的最优保留数量是多少？", "128K 场景下是否需要同步提高 LoRA Rank？"],

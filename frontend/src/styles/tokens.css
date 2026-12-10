@@ -311,15 +311,15 @@ button:disabled {
   animation: gentleFadeIn 280ms var(--ease-silk) both;
 }
 
-/* Clean Markdown typography */
+/* Clean Markdown typography (editorial readability) */
 .prose-editorial {
-  font-size: 14px;
-  line-height: 1.72;
+  font-size: 13.5px;
+  line-height: 1.8;
   color: var(--ink-body);
   overflow-wrap: anywhere;
 }
 .prose-editorial pre {
-  margin: 0.6em 0;
+  margin: 0.7em 0;
   padding: 10px 12px;
   border-radius: 12px;
   background: var(--bg-canvas);
@@ -335,26 +335,36 @@ button:disabled {
 .prose-editorial h3 {
   font-weight: 600;
   color: var(--ink-primary);
-  margin-top: 1.1em;
-  margin-bottom: 0.4em;
-  line-height: 1.35;
+  margin-top: 1.35em;
+  margin-bottom: 0.55em;
+  line-height: 1.4;
+}
+.prose-editorial h2:first-child,
+.prose-editorial h3:first-child {
+  margin-top: 0;
 }
 .prose-editorial h2 {
-  font-size: 15px;
+  font-size: 14.5px;
+  padding-bottom: 0.35em;
+  border-bottom: 1px solid var(--divider);
 }
 .prose-editorial h3 {
-  font-size: 14px;
+  font-size: 13.5px;
+}
+.prose-editorial strong {
+  color: var(--ink-primary);
+  font-weight: 600;
 }
 .prose-editorial p {
-  margin: 0.45em 0;
+  margin: 0.55em 0;
 }
 .prose-editorial ul,
 .prose-editorial ol {
-  margin: 0.4em 0;
-  padding-left: 1.2em;
+  margin: 0.5em 0;
+  padding-left: 1.25em;
 }
 .prose-editorial li {
-  margin: 0.25em 0;
+  margin: 0.4em 0;
 }
 .prose-editorial blockquote {
   margin: 0.6em 0;

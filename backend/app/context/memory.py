@@ -129,10 +129,19 @@ class ContextAssembler:
         lines: list[str] = [f"当前子议题：{digest.get('current_topic') or '讨论中'}"]
         kps = digest.get("key_points") or []
         if kps:
-            lines.append("核心要点：")
-            for kp in kps[:10]:
+            lines.append("按时间顺序的讨论脉络：")
+            for kp in kps[:8]:
                 if isinstance(kp, dict):
-                    lines.append(f"- [{kp.get('speaker', '')}] {kp.get('point', '')}")
+                    if kp.get("title"):
+                        st = f"[{kp['stage']}] " if kp.get("stage") else ""
+                        summary = kp.get("summary") or ""
+                        pts = kp.get("points") or []
+                        lines.append(f"- {st}{kp['title']}：{summary}")
+                        for sub in pts[:3]:
+                            lines.append(f"  · {sub}")
+                    else:
+                        spk = f"[{kp.get('speaker', '')}] " if kp.get("speaker") else ""
+                        lines.append(f"- {spk}{kp.get('point', '')}")
                 else:
                     lines.append(f"- {kp}")
         cons = digest.get("consensus") or []

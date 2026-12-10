@@ -258,8 +258,8 @@ class AppSettings(BaseModel):
             base_url="https://api.deepseek.com",
             model="deepseek-flash",
             temperature=0.15,
-            timeout_sec=45.0,
-            max_tokens=2048,
+            timeout_sec=60.0,
+            max_tokens=4096,
         )
     )
     llm_advisor: LLMSlotConfig = Field(
@@ -269,8 +269,8 @@ class AppSettings(BaseModel):
             base_url="https://api.deepseek.com",
             model="deepseek-v4-pro",
             temperature=0.35,
-            timeout_sec=90.0,
-            max_tokens=4096,
+            timeout_sec=120.0,
+            max_tokens=6144,
         )
     )
     llm_vision: LLMSlotConfig = Field(
@@ -280,8 +280,8 @@ class AppSettings(BaseModel):
             base_url="https://api.deepseek.com",
             model="deepseek-flash",
             temperature=0.25,
-            timeout_sec=60.0,
-            max_tokens=4096,
+            timeout_sec=90.0,
+            max_tokens=6144,
         )
     )
     llm_audio: LLMSlotConfig = Field(

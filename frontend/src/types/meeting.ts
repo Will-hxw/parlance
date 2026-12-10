@@ -105,6 +105,16 @@ export interface AdvisorCard {
   created_at: string;
 }
 
+export interface DigestStagePoint {
+  stage?: string;
+  title?: string;
+  summary?: string;
+  points?: string[];
+  // Legacy fallback fields
+  speaker?: string;
+  point?: string;
+}
+
 export interface LiveDigest {
   id: string;
   meeting_id: string;
@@ -112,7 +122,7 @@ export interface LiveDigest {
   last_utterance_seq: number;
   covered_end_ms?: number | null;
   current_topic: string;
-  key_points: { speaker: string; point: string }[];
+  key_points: DigestStagePoint[];
   consensus: string[];
   open_questions: string[];
   action_items: { owner: string; task: string; deadline: string }[];

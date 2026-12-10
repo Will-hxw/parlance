@@ -71,7 +71,7 @@ class MeetingReviewer:
             transcript_excerpt="\n".join(transcript_lines),
             glossary_text="\n".join(glossary_lines),
         )
-        resp = await self.llm_router.complete("llm_advisor", messages, max_tokens=4096)
+        resp = await self.llm_router.complete("llm_advisor", messages, max_tokens=8192)
         self.repo.add_meeting_cost(meeting_id, resp.usage.estimated_cost_usd)
         md = resp.content.strip()
         self.repo.update_meeting(meeting_id, review_markdown=md)
@@ -128,7 +128,7 @@ class MeetingReviewer:
             glossary_text="\n".join(glossary_lines),
         )
         chunks: list[str] = []
-        async for kind, delta in self.llm_router.stream_chat_events("llm_advisor", messages, max_tokens=6144):
+        async for kind, delta in self.llm_router.stream_chat_events("llm_advisor", messages, max_tokens=8192):
             if kind == "thinking":
                 yield {"type": "thinking", "text": delta}
             else:

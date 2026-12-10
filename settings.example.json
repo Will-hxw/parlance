@@ -22,8 +22,8 @@
     "api_key": "",
     "model": "deepseek-flash",
     "temperature": 0.15,
-    "timeout_sec": 45.0,
-    "max_tokens": 2048,
+    "timeout_sec": 60.0,
+    "max_tokens": 4096,
     "extra_headers": {}
   },
   "llm_advisor": {
@@ -33,8 +33,8 @@
     "api_key": "",
     "model": "deepseek-v4-pro",
     "temperature": 0.35,
-    "timeout_sec": 90.0,
-    "max_tokens": 4096,
+    "timeout_sec": 120.0,
+    "max_tokens": 6144,
     "extra_headers": {}
   },
   "llm_vision": {
@@ -44,8 +44,8 @@
     "api_key": "",
     "model": "deepseek-flash",
     "temperature": 0.25,
-    "timeout_sec": 60.0,
-    "max_tokens": 4096,
+    "timeout_sec": 90.0,
+    "max_tokens": 6144,
     "extra_headers": {}
   },
   "llm_audio": {
