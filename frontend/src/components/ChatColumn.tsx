@@ -105,6 +105,13 @@ export const ChatColumn: React.FC = () => {
     }
   }, [quotedUtteranceId]);
 
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 112)}px`;
+  }, [chatInput]);
+
   if (!meeting) return null;
 
   const activeModel =
@@ -383,19 +390,21 @@ export const ChatColumn: React.FC = () => {
 
       {/* Bottom Composer */}
       <div className="shrink-0 px-3.5 pb-3 pt-1">
-        {/* Compact quick pills */}
+        {/* Compact quick pills — fill composer for editing instead of auto-sending */}
         <div className="no-scrollbar mb-2 flex flex-wrap items-center gap-1.5">
           {QUICK_CAPSULES.map((c) => (
             <button
               key={c.label}
               disabled={chatSending}
               onClick={() => {
-                if (c.label === '拟英文') {
-                  setChatInput(c.prompt);
-                  inputRef.current?.focus();
-                } else {
-                  handleSendChat(c.prompt);
-                }
+                setChatInput(c.prompt);
+                requestAnimationFrame(() => {
+                  const el = inputRef.current;
+                  if (el) {
+                    el.focus();
+                    el.setSelectionRange(c.prompt.length, c.prompt.length);
+                  }
+                });
               }}
               className="tactile btn-surface rounded-[9px] px-2.5 py-1 text-[12px] font-medium"
               style={{ color: 'var(--ink-secondary)' }}
