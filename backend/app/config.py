@@ -51,10 +51,10 @@ LLM_PROVIDER_PRESETS: list[dict[str, Any]] = [
         "name": "DeepSeek",
         "protocol": "openai",
         "base_url": "https://api.deepseek.com",
-        "models": ["deepseek-v4-pro", "deepseek-flash"],
+        "models": ["deepseek-flash", "deepseek-v4-pro"],
         "supports_vision": True,
         "supports_audio": False,
-        "note": "deepseek-v4-pro 顶级推理，deepseek-flash 极速读图+缓存",
+        "note": "deepseek-flash 极速纠偏意译（high思考 + 磁盘缓存）",
     },
     {
         "id": "minimax",
@@ -253,10 +253,10 @@ class AppSettings(BaseModel):
     stt: STTConfig = Field(default_factory=STTConfig)
     llm_refine: LLMSlotConfig = Field(
         default_factory=lambda: LLMSlotConfig(
-            provider="minimax",
+            provider="deepseek",
             protocol="openai",
-            base_url="https://api.minimaxi.com/v1",
-            model="MiniMax-M4",
+            base_url="https://api.deepseek.com",
+            model="deepseek-flash",
             temperature=0.2,
             timeout_sec=60.0,
             max_tokens=4096,

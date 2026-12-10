@@ -70,11 +70,11 @@ pnpm build
     "async_model": "stt-async-v6"
   },
   "llm_refine": {
-    "provider": "minimax",
+    "provider": "deepseek",
     "protocol": "openai",
-    "base_url": "https://api.minimaxi.com/v1",
+    "base_url": "https://api.deepseek.com",
     "api_key": "YOUR_API_KEY",
-    "model": "MiniMax-M4"
+    "model": "deepseek-flash"
   },
   "llm_advisor": {
     "provider": "minimax",
@@ -101,6 +101,7 @@ pnpm build
 ```
 
 > 支持任意 OpenAI 兼容协议、Gemini 协议或 Anthropic 协议的官方及中转接口，可自由修改 `base_url`、`model` 与 `api_key`。  
+> 代理留空时，国内主流官方 API（DeepSeek / MiniMax / 阿里云百炼 / Kimi / 智谱等）自动直连，绕开本地系统代理以降低延迟并避免断流；海外接口继续走系统代理。  
 > `settings.json` 与 `data/` 已列入 `.gitignore`，切勿提交真实密钥。
 
 ---

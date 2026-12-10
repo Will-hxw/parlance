@@ -94,7 +94,10 @@ class DashScopeRealtimeProvider(STTProvider):
         while not self._closed:
             try:
                 headers = {"Authorization": f"bearer {cfg.api_key.strip()}"}
-                async with websockets.connect(ws_url, additional_headers=headers, open_timeout=15) as ws:
+                ws_proxy = cfg.proxy_url.strip() or None
+                async with websockets.connect(
+                    ws_url, additional_headers=headers, open_timeout=15, proxy=ws_proxy
+                ) as ws:
                     self._ws = ws
                     self._task_id = uuid.uuid4().hex
                     run_task_msg = {
@@ -195,7 +198,10 @@ async def test_dashscope_asr_connection(config: STTSessionConfig) -> dict[str, A
     t0 = time.perf_counter()
     try:
         headers = {"Authorization": f"bearer {config.api_key.strip()}"}
-        async with websockets.connect(ws_url, additional_headers=headers, open_timeout=12) as ws:
+        ws_proxy = config.proxy_url.strip() or None
+        async with websockets.connect(
+            ws_url, additional_headers=headers, open_timeout=12, proxy=ws_proxy
+        ) as ws:
             tid = uuid.uuid4().hex
             await ws.send(
                 json.dumps(

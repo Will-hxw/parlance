@@ -11,6 +11,7 @@ import time
 import wave
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Literal
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import BaseModel
@@ -86,6 +87,28 @@ def _normalize_openai_endpoint(base_url: str) -> str:
     return f"{url}/chat/completions"
 
 
+_CN_DIRECT_DOMAINS: tuple[str, ...] = (
+    "minimaxi.com",
+    "aliyuncs.com",
+    "deepseek.com",
+    "moonshot.cn",
+    "bigmodel.cn",
+    "ant-ling.com",
+    "hunyuan.cloud.tencent.com",
+    "stepfun.com",
+    "baichuan-ai.com",
+    "volces.com",
+    "xf-yun.com",
+)
+
+
+def _is_cn_direct_endpoint(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    if not host:
+        return False
+    return any(host == d or host.endswith(f".{d}") for d in _CN_DIRECT_DOMAINS)
+
+
 class LLMRouter:
     def __init__(self, settings_mgr: SettingsManager) -> None:
         self.settings_mgr = settings_mgr
@@ -93,8 +116,16 @@ class LLMRouter:
     def get_slot(self, slot_name: SlotName) -> LLMSlotConfig:
         return getattr(self.settings_mgr.current, slot_name)
 
-    def _build_client(self, timeout_sec: float) -> httpx.AsyncClient:
+    def _build_client(self, timeout_sec: float, target_url: str = "") -> httpx.AsyncClient:
         proxy = self.settings_mgr.current.proxy_url.strip() or None
+        if proxy is None and _is_cn_direct_endpoint(target_url):
+            # Bypass local system proxy for mainland China APIs to cut latency and avoid proxy SSL EOFs
+            return httpx.AsyncClient(
+                timeout=httpx.Timeout(timeout_sec, connect=15.0),
+                proxy=None,
+                trust_env=False,
+                follow_redirects=True,
+            )
         return httpx.AsyncClient(
             timeout=httpx.Timeout(timeout_sec, connect=15.0),
             proxy=proxy,
@@ -303,7 +334,7 @@ class LLMRouter:
                 if text_part:
                     yield ("content", text_part)
 
-        async with self._build_client(slot.timeout_sec) as client:
+        async with self._build_client(slot.timeout_sec, endpoint) as client:
             async with client.stream("POST", endpoint, headers=headers, json=payload) as r:
                 if r.status_code == 400 and ("thinking" in payload or "reasoning_effort" in payload):
                     body = await r.aread()
@@ -371,7 +402,7 @@ class LLMRouter:
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
 
-        async with self._build_client(slot.timeout_sec) as client:
+        async with self._build_client(slot.timeout_sec, endpoint) as client:
             r = await client.post(endpoint, headers=headers, json=payload)
             if r.status_code == 400 and ("thinking" in payload or "reasoning_effort" in payload):
                 rl = r.text.lower()
@@ -459,7 +490,7 @@ class LLMRouter:
             payload["systemInstruction"] = {"parts": system_parts}
 
         headers = {"x-goog-api-key": slot.api_key.strip(), "Content-Type": "application/json"}
-        async with self._build_client(slot.timeout_sec) as client:
+        async with self._build_client(slot.timeout_sec, endpoint) as client:
             r = await client.post(endpoint, headers=headers, json=payload)
             if r.status_code >= 400:
                 raise _classify_http_error(r.status_code, r.text)
@@ -546,7 +577,7 @@ class LLMRouter:
             "Content-Type": "application/json",
             **slot.extra_headers,
         }
-        async with self._build_client(slot.timeout_sec) as client:
+        async with self._build_client(slot.timeout_sec, endpoint) as client:
             r = await client.post(endpoint, headers=headers, json=payload)
             if r.status_code >= 400:
                 raise _classify_http_error(r.status_code, r.text)

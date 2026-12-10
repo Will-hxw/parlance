@@ -16,11 +16,11 @@
     "api_base_override": ""
   },
   "llm_refine": {
-    "provider": "minimax",
+    "provider": "deepseek",
     "protocol": "openai",
-    "base_url": "https://api.minimaxi.com/v1",
+    "base_url": "https://api.deepseek.com",
     "api_key": "",
-    "model": "MiniMax-M4",
+    "model": "deepseek-flash",
     "temperature": 0.2,
     "timeout_sec": 60.0,
     "max_tokens": 4096,

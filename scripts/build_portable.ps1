@@ -72,13 +72,13 @@ Parlance · 实时双语会议翻译与 AI 会议参谋（Windows 便携版）
 1. 语音 API（负责实时听写与说话人区分）
    - 推荐：Soniox（模型 stt-rt-v6 / stt-async-v6），中英混说与非母语重口音识别极强；
    - 国内直连备选：阿里云百炼（Paraformer）。
-   - 如需代理访问海外 API，可在该页下方填写代理地址（如 http://127.0.0.1:7897）。
+   - 代理留空时：国内主流官方 API（DeepSeek / MiniMax / 阿里云百炼等）自动直连，海外接口自动跟随系统代理；如需指定固定代理可在下方填写（如 http://127.0.0.1:7897）。
 
 2. 大模型（四个功能槽位，均支持 OpenAI / Gemini / Claude 兼容协议及任意官方/中转 Base URL）
-   - 槽位 1 · 纠偏意译（左列时间线）：推荐 MiniMax-M4 或 DeepSeek Flash；
-   - 槽位 2 · 参谋复盘（中列参谋、脉络、复盘）：推荐 MiniMax-M4；
-   - 槽位 3 · 对话与看图（右列自由对话与 Ctrl+V 贴图）：推荐 MiniMax-M4 或 DeepSeek Flash；
-     （槽位 1~3 用同一厂商 Key 时，可点右上角「复用槽位 1 Key 到槽位 2/3」一键填好）
+   - 槽位 1 · 纠偏意译（左列时间线）：推荐 DeepSeek deepseek-flash（高思考兼顾速度与精准纠偏）；
+   - 槽位 2 · 参谋复盘（中列参谋、脉络、复盘）：推荐 MiniMax-M4（high 深度思考）；
+   - 槽位 3 · 对话与看图（右列自由对话与 Ctrl+V 贴图）：推荐 MiniMax-M4（支持原生读图）；
+     （若多个槽位用同一厂商 Key，可点右上角「复用槽位 1 Key 到槽位 2/3」一键填好）
    - 槽位 4 · 原声重听（单句 WAV 听音复核）：推荐阿里云百炼 qwen3.5-omni-plus 或 Google Gemini Flash（选填，不填也可正常使用核心功能）。
 
 【三、开会使用流程】
