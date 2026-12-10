@@ -3,9 +3,54 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import AsyncIterator, Literal
+
+
+class AudioTimelineMapper:
+    """
+    Exact piecewise mapping from STT audio-stream cursor (cumulative ms of PCM sent over
+    the current WebSocket) to exact local WAV timeline offset (ms).
+
+    Eliminates drift caused by VAD silence skipping, pre-roll bursts, pause/resume, and WS reconnects.
+    """
+
+    def __init__(self, bytes_per_ms: float = 32.0, max_anchors: int = 2000) -> None:
+        self._bytes_per_ms = bytes_per_ms
+        self._sent_ms: float = 0.0
+        self._expected_next_wav_ms: float | None = None
+        self._anchors: deque[tuple[float, float]] = deque(maxlen=max_anchors)
+
+    def reset(self) -> None:
+        self._sent_ms = 0.0
+        self._expected_next_wav_ms = None
+        self._anchors.clear()
+
+    def record_sent(self, wav_start_ms: int, byte_len: int) -> None:
+        if byte_len <= 0:
+            return
+        dur_ms = byte_len / self._bytes_per_ms
+        wav_ms = float(wav_start_ms)
+        if (
+            not self._anchors
+            or self._expected_next_wav_ms is None
+            or abs(wav_ms - self._expected_next_wav_ms) > 80.0
+        ):
+            self._anchors.append((self._sent_ms, wav_ms))
+        self._sent_ms += dur_ms
+        self._expected_next_wav_ms = wav_ms + dur_ms
+
+    def map_to_wav_ms(self, stt_ms: int, fallback_wav_ms: int = 0) -> int:
+        if not self._anchors:
+            return max(0, fallback_wav_ms)
+        target = float(stt_ms)
+        for anchor_stt, anchor_wav in reversed(self._anchors):
+            if anchor_stt <= target:
+                return max(0, int(round(anchor_wav + (target - anchor_stt))))
+        first_stt, first_wav = self._anchors[0]
+        return max(0, int(round(first_wav + (target - first_stt))))
 
 
 @dataclass

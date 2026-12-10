@@ -108,6 +108,7 @@ class MeetingAudioRecorder:
         self.meeting_dir.mkdir(parents=True, exist_ok=True)
         self._writers: dict[str, CrashSafeWavWriter] = {}
         self._segment_ids: dict[str, str] = {}
+        self._segment_starts_ms: dict[str, int] = {}
         self._lock = Lock()
 
     def start_channel(self, channel: str, timeline_start_ms: int) -> Path:
@@ -137,6 +138,7 @@ class MeetingAudioRecorder:
                 raise
             self._writers[channel] = writer
             self._segment_ids[channel] = seg["id"]
+            self._segment_starts_ms[channel] = timeline_start_ms
             return wav_path
 
     def write(self, channel: str, pcm16_bytes: bytes) -> int:
@@ -145,6 +147,16 @@ class MeetingAudioRecorder:
             return 0
         dur_ms = writer.write(pcm16_bytes)
         return dur_ms
+
+    def write_with_wav_start_ms(self, channel: str, pcm16_bytes: bytes) -> int:
+        """Append PCM bytes and return the exact meeting timeline start_ms of this chunk in the WAV file."""
+        writer = self._writers.get(channel)
+        if not writer:
+            return 0
+        seg_start = self._segment_starts_ms.get(channel, 0)
+        chunk_start_rel_ms = writer.duration_ms
+        writer.write(pcm16_bytes)
+        return seg_start + chunk_start_rel_ms
 
     def flush_all(self) -> None:
         with self._lock:
@@ -163,6 +175,7 @@ class MeetingAudioRecorder:
                     self.repo.update_audio_segment_duration(seg_id, dur_ms)
             self._writers.clear()
             self._segment_ids.clear()
+            self._segment_starts_ms.clear()
 
 
 def slice_meeting_audio_wav(

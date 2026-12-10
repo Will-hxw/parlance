@@ -267,8 +267,8 @@ class ActiveRecordingSession:
     def _on_audio_packet(self, pkt: AudioChunkPacket) -> None:
         if self.paused:
             return
-        # Always write unmodified raw audio to crash-safe local WAV backup
-        self.recorder.write(pkt.channel, pkt.raw_pcm16_bytes)
+        # Always write unmodified raw audio to crash-safe local WAV backup and capture exact WAV start_ms
+        wav_start_ms = self.recorder.write_with_wav_start_ms(pkt.channel, pkt.raw_pcm16_bytes)
 
         if pkt.channel == "mic":
             self._mic_level = pkt.level
@@ -290,13 +290,15 @@ class ActiveRecordingSession:
                 )
             )
 
-        # Forward to STT synchronously (strict frame order, zero redundant asyncio.Task churn)
+        # Forward to STT synchronously with exact WAV chunk start_ms (zero drift across VAD silence/reconnects)
         provider = self._stt_providers.get(pkt.channel)
         gate = self._vad_gates.get(pkt.channel)
         if provider and gate:
-            chunks_to_send, _just_went_silent = gate.feed(pkt.pcm_f32, pkt.pcm16_bytes)
-            for chunk in chunks_to_send:
-                provider.enqueue_audio(chunk, timeline_ms=pkt.timeline_ms)
+            chunks_to_send, _just_went_silent = gate.feed(
+                pkt.pcm_f32, pkt.pcm16_bytes, wav_start_ms=wav_start_ms
+            )
+            for chunk_wav_ms, chunk in chunks_to_send:
+                provider.enqueue_audio(chunk, timeline_ms=chunk_wav_ms)
 
     async def _level_broadcast_loop(self) -> None:
         """Dedicated ~15fps audio meter broadcaster decoupled from audio packet callbacks."""

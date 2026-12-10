@@ -45,7 +45,7 @@ class HighPassFilter:
 
 
 class EnergyVADGate:
-    """Lightweight energy VAD with 300ms pre-roll buffer and silence hold."""
+    """Lightweight energy VAD with 600ms pre-roll buffer preserving exact WAV timestamps."""
 
     def __init__(
         self,
@@ -56,31 +56,33 @@ class EnergyVADGate:
     ) -> None:
         self.threshold = threshold
         self.hold_chunks = max(1, int(hold_sec / chunk_duration_sec))
-        self._pre_roll: deque[bytes] = deque(maxlen=pre_roll_chunks)
+        self._pre_roll: deque[tuple[int, bytes]] = deque(maxlen=pre_roll_chunks)
         self._active_countdown = 0
         self._was_active = False
 
-    def feed(self, pcm_f32: np.ndarray, pcm16_bytes: bytes) -> tuple[list[bytes], bool]:
-        """Return (chunks_to_send, just_went_silent)."""
+    def feed(
+        self, pcm_f32: np.ndarray, pcm16_bytes: bytes, wav_start_ms: int = 0
+    ) -> tuple[list[tuple[int, bytes]], bool]:
+        """Return (list of (wav_start_ms, pcm16_bytes), just_went_silent)."""
         rms = compute_rms(pcm_f32)
         if rms >= self.threshold:
-            chunks_out: list[bytes] = []
+            chunks_out: list[tuple[int, bytes]] = []
             if not self._was_active:
                 chunks_out.extend(self._pre_roll)
                 self._pre_roll.clear()
                 self._was_active = True
             self._active_countdown = self.hold_chunks
-            chunks_out.append(pcm16_bytes)
+            chunks_out.append((wav_start_ms, pcm16_bytes))
             return chunks_out, False
 
         if self._active_countdown > 0:
             self._active_countdown -= 1
             if self._active_countdown == 0:
                 self._was_active = False
-                return [pcm16_bytes], True  # trigger STT finalize before idling
-            return [pcm16_bytes], False
+                return [(wav_start_ms, pcm16_bytes)], True  # trigger STT finalize before idling
+            return [(wav_start_ms, pcm16_bytes)], False
 
-        self._pre_roll.append(pcm16_bytes)
+        self._pre_roll.append((wav_start_ms, pcm16_bytes))
         return [], False
 
 

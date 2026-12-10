@@ -11,7 +11,7 @@ from typing import Any, AsyncIterator
 
 import websockets
 
-from app.stt.base import FatalSTTError, STTEvent, STTProvider, STTSessionConfig, STTToken
+from app.stt.base import AudioTimelineMapper, FatalSTTError, STTEvent, STTProvider, STTSessionConfig, STTToken
 
 logger = logging.getLogger("meeting_ai.stt.dashscope")
 
@@ -27,10 +27,10 @@ class DashScopeRealtimeProvider(STTProvider):
         self._closed = False
         self._task_id = ""
         self._event_queue: asyncio.Queue[STTEvent | None] = asyncio.Queue()
-        self._audio_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=400)
+        self._audio_queue: asyncio.Queue[tuple[int, bytes] | None] = asyncio.Queue(maxsize=400)
         self._runner_task: asyncio.Task | None = None
         self._last_timeline_ms = 0
-        self._session_timeline_base_ms = 0
+        self._timeline_mapper = AudioTimelineMapper()
 
     async def connect(self, config: STTSessionConfig) -> None:
         self._config = config
@@ -41,15 +41,16 @@ class DashScopeRealtimeProvider(STTProvider):
         if self._closed or not pcm16_bytes:
             return
         self._last_timeline_ms = timeline_ms
+        item = (timeline_ms, pcm16_bytes)
         try:
-            self._audio_queue.put_nowait(pcm16_bytes)
+            self._audio_queue.put_nowait(item)
         except asyncio.QueueFull:
             try:
                 self._audio_queue.get_nowait()
             except asyncio.QueueEmpty:
                 pass
             try:
-                self._audio_queue.put_nowait(pcm16_bytes)
+                self._audio_queue.put_nowait(item)
             except asyncio.QueueFull:
                 pass
 
@@ -155,7 +156,7 @@ class DashScopeRealtimeProvider(STTProvider):
                             raise FatalSTTError(err)
 
                     self._drain_audio_queue()
-                    self._session_timeline_base_ms = self._last_timeline_ms
+                    self._timeline_mapper.reset()
                     backoff = 1.0
                     await self._event_queue.put(
                         STTEvent(kind="status", channel=cfg.channel, status="connected", message="阿里云百炼语音引擎已连接")
@@ -222,7 +223,9 @@ class DashScopeRealtimeProvider(STTProvider):
                         except Exception:
                             pass
                     return
-                await ws.send(chunk)
+                wav_start_ms, pcm_bytes = chunk
+                self._timeline_mapper.record_sent(wav_start_ms, len(pcm_bytes))
+                await ws.send(pcm_bytes)
         except websockets.exceptions.ConnectionClosedOK:
             return
         except websockets.exceptions.ConnectionClosed:
@@ -251,12 +254,12 @@ class DashScopeRealtimeProvider(STTProvider):
                     b_ms = sentence.get("begin_time")
                     e_ms = sentence.get("end_time")
                     start_ms = (
-                        int(b_ms) + self._session_timeline_base_ms
+                        self._timeline_mapper.map_to_wav_ms(int(b_ms), self._last_timeline_ms)
                         if b_ms is not None
                         else max(0, self._last_timeline_ms - 1500)
                     )
                     end_ms = (
-                        int(e_ms) + self._session_timeline_base_ms
+                        self._timeline_mapper.map_to_wav_ms(int(e_ms), start_ms)
                         if e_ms is not None
                         else self._last_timeline_ms
                     )

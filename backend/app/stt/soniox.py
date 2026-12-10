@@ -14,6 +14,7 @@ import websockets
 
 from app.stt.base import (
     AsyncBatchSTTProvider,
+    AudioTimelineMapper,
     BatchUtteranceResult,
     FatalSTTError,
     STTEvent,
@@ -54,9 +55,9 @@ class SonioxRealtimeProvider(STTProvider):
         self._closed = False
         self._connected_evt = asyncio.Event()
         self._event_queue: asyncio.Queue[STTEvent | None] = asyncio.Queue()
-        self._audio_queue: asyncio.Queue[bytes | str | None] = asyncio.Queue(maxsize=400)
+        self._audio_queue: asyncio.Queue[tuple[int, bytes] | str | None] = asyncio.Queue(maxsize=400)
         self._runner_task: asyncio.Task | None = None
-        self._session_timeline_base_ms = 0
+        self._timeline_mapper = AudioTimelineMapper()
         self._last_timeline_ms = 0
         self.audio_bytes_sent = 0
 
@@ -70,15 +71,16 @@ class SonioxRealtimeProvider(STTProvider):
         if self._closed or not pcm16_bytes:
             return
         self._last_timeline_ms = timeline_ms
+        item = (timeline_ms, pcm16_bytes)
         try:
-            self._audio_queue.put_nowait(pcm16_bytes)
+            self._audio_queue.put_nowait(item)
         except asyncio.QueueFull:
             try:
                 self._audio_queue.get_nowait()
             except asyncio.QueueEmpty:
                 pass
             try:
-                self._audio_queue.put_nowait(pcm16_bytes)
+                self._audio_queue.put_nowait(item)
             except asyncio.QueueFull:
                 pass
 
@@ -167,9 +169,9 @@ class SonioxRealtimeProvider(STTProvider):
 
                 async with websockets.connect(ws_url, **connect_kwargs) as ws:
                     self._ws = ws
-                    # Flush stale buffered PCM from before disconnect so timeline alignment stays accurate
+                    # Flush stale buffered PCM and reset exact piecewise STT->WAV timeline map
                     self._drain_audio_queue()
-                    self._session_timeline_base_ms = self._last_timeline_ms
+                    self._timeline_mapper.reset()
                     init_payload: dict[str, Any] = {
                         "api_key": cfg.api_key.strip(),
                         "model": cfg.model or "stt-rt-v6",
@@ -270,9 +272,13 @@ class SonioxRealtimeProvider(STTProvider):
                     except Exception:
                         pass
                     return
-                if isinstance(item, bytes):
-                    self.audio_bytes_sent += len(item)
-                await ws.send(item)
+                if isinstance(item, tuple):
+                    wav_start_ms, pcm_bytes = item
+                    self._timeline_mapper.record_sent(wav_start_ms, len(pcm_bytes))
+                    self.audio_bytes_sent += len(pcm_bytes)
+                    await ws.send(pcm_bytes)
+                else:
+                    await ws.send(item)
         except websockets.exceptions.ConnectionClosedOK:
             return
         except websockets.exceptions.ConnectionClosed:
@@ -320,8 +326,16 @@ class SonioxRealtimeProvider(STTProvider):
                 src_lang = str(tk.get("source_language") or "")
                 raw_start = tk.get("start_ms")
                 raw_end = tk.get("end_ms")
-                start_ms = (int(raw_start) + self._session_timeline_base_ms) if raw_start is not None else 0
-                end_ms = (int(raw_end) + self._session_timeline_base_ms) if raw_end is not None else start_ms
+                start_ms = (
+                    self._timeline_mapper.map_to_wav_ms(int(raw_start), self._last_timeline_ms)
+                    if raw_start is not None
+                    else 0
+                )
+                end_ms = (
+                    self._timeline_mapper.map_to_wav_ms(int(raw_end), start_ms)
+                    if raw_end is not None
+                    else start_ms
+                )
                 parsed_tokens.append(
                     STTToken(
                         text=txt,

@@ -315,3 +315,48 @@ def test_advisor_v2_payload_l1_doc_inclusion_and_progressive_tools(tmp_path: Pat
         assert "00:55" in status_hint
     finally:
         db.close()
+
+
+def test_audio_timeline_mapper_eliminates_vad_silence_and_reconnect_drift():
+    import numpy as np
+    from app.audio.echo_guard import EnergyVADGate
+    from app.stt.base import AudioTimelineMapper
+
+    mapper = AudioTimelineMapper(bytes_per_ms=32.0)
+    gate = EnergyVADGate(threshold=0.01, hold_sec=0.2, pre_roll_chunks=5, chunk_duration_sec=0.04)
+    loud = np.full(640, 0.1, dtype=np.float32)
+    silent = np.zeros(640, dtype=np.float32)
+    pcm = b"\x00\x01" * 640  # 1280 bytes = 40ms
+
+    # 1. Speak from 0ms to 4000ms (100 chunks)
+    for i in range(100):
+        out, _ = gate.feed(loud, pcm, wav_start_ms=i * 40)
+        for w_ms, b in out:
+            mapper.record_sent(w_ms, len(b))
+
+    # 2. Long silence from 4000ms to 40000ms (36 seconds dropped by VAD!)
+    for i in range(100, 1000):
+        out, _ = gate.feed(silent, pcm, wav_start_ms=i * 40)
+        for w_ms, b in out:
+            mapper.record_sent(w_ms, len(b))
+
+    # 3. Speak again at 40000ms..44000ms; pre-roll starts at 39800ms (5*40=200ms earlier)
+    stt_cursor_at_speech = None
+    for i in range(1000, 1100):
+        out, _ = gate.feed(loud, pcm, wav_start_ms=i * 40)
+        for w_ms, b in out:
+            if w_ms == 40000:
+                stt_cursor_at_speech = int(round(mapper._sent_ms))
+            mapper.record_sent(w_ms, len(b))
+
+    assert stt_cursor_at_speech is not None
+    # STT cursor only advanced ~4.4s (not 40s!), yet mapper recovers EXACT 40000ms WAV offset!
+    assert stt_cursor_at_speech < 5000
+    assert mapper.map_to_wav_ms(stt_cursor_at_speech) == 40000
+    assert mapper.map_to_wav_ms(stt_cursor_at_speech + 2500) == 42500
+
+    # 4. Simulate WS reconnect at WAV = 900,000ms (15:00)
+    mapper.reset()
+    for i in range(50):
+        mapper.record_sent(900_000 + i * 40, len(pcm))
+    assert mapper.map_to_wav_ms(1200) == 901_200
