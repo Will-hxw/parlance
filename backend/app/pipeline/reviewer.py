@@ -50,6 +50,10 @@ class MeetingReviewer:
             raise ValueError("会议不存在")
 
         ctx = self.assembler.assemble(meeting_id, recent_limit=20)
+        docs_corpus = self.assembler.build_docs_corpus(meeting_id, max_chars=20000)
+        full_transcript, _, _ = self.assembler.build_full_transcript(
+            meeting_id, max_chars=85000, tail_chars=75000
+        )
         speakers = {s["id"]: s for s in self.repo.list_speakers(meeting_id)}
         utts = self.repo.list_utterances(meeting_id)
         cards = self.repo.list_advisor_cards(meeting_id)
@@ -57,20 +61,17 @@ class MeetingReviewer:
         glossary = self.repo.list_glossary(meeting_id, enabled_only=True)
 
         starred_lines: list[str] = []
-        transcript_lines: list[str] = []
         for u in utts:
+            if not u.get("is_starred"):
+                continue
             sp = speakers.get(u["speaker_id"], {})
             ts = format_timestamp_ms(int(u.get("start_ms", 0)))
-            line = (
-                f"[{ts}] {sp.get('display_name', 'Speaker')}: {u.get('corrected_text', '')}\n"
-                f"  译: {u.get('semantic_translation', '')}"
-            )
-            transcript_lines.append(line)
-            if u.get("is_starred"):
-                starred_lines.append(line)
+            orig = u.get("corrected_text") or u.get("raw_asr_text") or ""
+            trans = u.get("semantic_translation") or u.get("draft_translation") or ""
+            starred_lines.append(f"[{ts}] {sp.get('display_name', 'Speaker')}: {orig}\n  译: {trans}")
 
         advisor_lines: list[str] = []
-        for c in reversed(cards[:20]):
+        for c in reversed(cards[:50]):
             r_s = c.get("range_start_ms")
             r_e = c.get("range_end_ms")
             span = ""
@@ -78,16 +79,26 @@ class MeetingReviewer:
                 s_str = format_timestamp_ms(int(r_s))
                 e_str = format_timestamp_ms(int(r_e if r_e is not None else r_s))
                 span = f"({s_str}–{e_str}) " if s_str != e_str else f"({s_str}) "
-            block = f"- {span}[{c.get('topic_tag', '')}] {c.get('insight_zh', '')}"
+            block_parts = [f"- {span}[{c.get('topic_tag', '')}] {c.get('insight_zh', '')}"]
+            for sec in c.get("sections") or []:
+                if isinstance(sec, dict) and sec.get("title"):
+                    block_parts.append(f"  · 板块「{sec['title']}」({sec.get('time_range', '')})：{sec.get('tldr', '')}")
+                    for rk in sec.get("subtext_and_risks") or []:
+                        block_parts.append(f"    ! 潜台词/风险：{rk}")
+            for gap in c.get("gaps_and_advice") or []:
+                block_parts.append(f"  · 把关建议：{gap}")
+            for q in c.get("questions") or []:
+                if isinstance(q, dict) and q.get("angle_zh"):
+                    block_parts.append(f"  · 追问角度：{q['angle_zh']}")
             if c.get("perspective_zh"):
-                block += f"\n  补充：{c['perspective_zh']}"
-            advisor_lines.append(block)
+                block_parts.append(f"  · 补充：{c['perspective_zh']}")
+            advisor_lines.append("\n".join(block_parts))
 
         chat_lines: list[str] = []
-        for msg in chats[-30:]:
+        for msg in chats[-60:]:
             role_lbl = "用户提问" if msg["role"] == "user" else "AI 解答"
             img_tag = " [附截屏]" if msg.get("image_path") else ""
-            chat_lines.append(f"- **{role_lbl}**{img_tag}：{(msg.get('content') or '').strip()[:900]}")
+            chat_lines.append(f"- **{role_lbl}**{img_tag}：{(msg.get('content') or '').strip()[:1200]}")
 
         glossary_lines = [
             f"- {g['source_term']} => {g.get('target_term', '')} ({g.get('note', '')})"
@@ -97,6 +108,7 @@ class MeetingReviewer:
         return {
             "meeting": meeting,
             "ctx": ctx,
+            "docs_corpus": docs_corpus,
             "speakers": speakers,
             "utts": utts,
             "cards": cards,
@@ -105,7 +117,7 @@ class MeetingReviewer:
             "starred_text": "\n".join(starred_lines),
             "advisor_highlights": "\n".join(advisor_lines),
             "chat_highlights": "\n".join(chat_lines),
-            "transcript_excerpt": "\n".join(transcript_lines),
+            "transcript_excerpt": full_transcript,
             "glossary_text": "\n".join(glossary_lines),
         }
 
@@ -121,6 +133,7 @@ class MeetingReviewer:
 
         messages = build_post_meeting_review_messages(
             l1_static_anchor=data["ctx"].l1_static_anchor,
+            docs_corpus=data["docs_corpus"],
             latest_digest_text=data["ctx"].l2_rolling_digest,
             starred_text=data["starred_text"],
             advisor_highlights=data["advisor_highlights"],
@@ -128,14 +141,16 @@ class MeetingReviewer:
             transcript_excerpt=data["transcript_excerpt"],
             glossary_text=data["glossary_text"],
         )
-        resp = await self.llm_router.complete("llm_advisor", messages, max_tokens=8192)
+        resp = await self.llm_router.complete(
+            "llm_advisor", messages, max_tokens=16384, reasoning_effort="max"
+        )
         self.repo.add_meeting_cost(meeting_id, resp.usage.estimated_cost_usd)
         md = resp.content.strip()
         self.repo.update_meeting(meeting_id, review_markdown=md)
         return md
 
     async def stream_review(self, meeting_id: str) -> AsyncIterator[dict[str, Any]]:
-        """Stream full-context summary report Markdown incrementally via SSE and persist on completion."""
+        """Stream full-context ultimate Report Markdown incrementally via SSE and persist on completion."""
         data = self._collect_review_inputs(meeting_id)
         slot = self.llm_router.get_slot("llm_advisor")
         if not slot.api_key.strip():
@@ -149,6 +164,7 @@ class MeetingReviewer:
 
         messages = build_post_meeting_review_messages(
             l1_static_anchor=data["ctx"].l1_static_anchor,
+            docs_corpus=data["docs_corpus"],
             latest_digest_text=data["ctx"].l2_rolling_digest,
             starred_text=data["starred_text"],
             advisor_highlights=data["advisor_highlights"],
@@ -157,7 +173,9 @@ class MeetingReviewer:
             glossary_text=data["glossary_text"],
         )
         chunks: list[str] = []
-        async for kind, delta in self.llm_router.stream_chat_events("llm_advisor", messages, max_tokens=8192):
+        async for kind, delta in self.llm_router.stream_chat_events(
+            "llm_advisor", messages, max_tokens=16384, reasoning_effort="max"
+        ):
             if kind == "thinking":
                 yield {"type": "thinking", "text": delta}
             else:
@@ -173,102 +191,34 @@ class MeetingReviewer:
     # ───────────────────────── Polished Markdown Documents ─────────────────────────
 
     def build_summary_report_md(self, meeting_id: str) -> str:
-        """01_完整会议总结报告.md: Ultimate AI summary + Digest timeline + Advisor + Chat highlights."""
+        """01_完整会议总结报告.md: Directly uses the ultimate post-meeting Report (unified with 复盘)."""
         snap = self.repo.get_meeting_snapshot(meeting_id)
         if not snap:
             raise ValueError("会议不存在")
         m = snap["meeting"]
-        digest = snap.get("latest_digest")
-        cards = snap.get("advisor_cards") or []
-        chats = snap.get("chat_messages") or []
+        utts = snap.get("utterances") or []
 
         parts: list[str] = [
             f"# {m['title']} · 会议总结报告",
             "",
             f"> **时间**：{_format_local_datetime(m.get('created_at'))} &nbsp;|&nbsp; "
             f"**时长**：{format_timestamp_ms(int(m.get('duration_sec', 0)) * 1000)} &nbsp;|&nbsp; "
-            f"**领域**：{m.get('domain') or '未填写'}",
+            f"**领域**：{m.get('domain') or '未填写'} &nbsp;|&nbsp; "
+            f"**发言**：{len(utts)} 条",
             "",
         ]
 
-        if m.get("review_markdown"):
-            parts.extend([m["review_markdown"].strip(), ""])
-        else:
-            parts.extend(["*（尚未生成 AI 综合复盘正文，以下整理自本场实时脉络、参谋与对话记录。）*", ""])
+        review_md = (m.get("review_markdown") or "").strip()
+        if review_md:
+            parts.append(review_md)
+            return "\n".join(parts).strip() + "\n"
 
-        # Appendix A: Chronological Logic Digest
-        if digest:
-            parts.extend(["---", "", "## 附录 A · 会议逻辑脉络", ""])
-            parts.append(f"**主线**：{digest.get('current_topic') or '讨论进行中'}")
-            parts.append("")
-            for kp in digest.get("key_points") or []:
-                if isinstance(kp, dict) and kp.get("title"):
-                    st = f"`{kp['stage']}` " if kp.get("stage") else ""
-                    parts.append(f"### {st}{kp['title']}")
-                    if kp.get("summary"):
-                        parts.append(kp["summary"])
-                    for sub in kp.get("points") or []:
-                        parts.append(f"- {sub}")
-                    parts.append("")
-                elif isinstance(kp, dict) and kp.get("point"):
-                    parts.append(f"- {kp['point']}")
-            if digest.get("consensus"):
-                parts.append("**已达成共识**")
-                for c in digest["consensus"]:
-                    parts.append(f"- {c}")
-                parts.append("")
-            if digest.get("open_questions"):
-                parts.append("**待确认问题**")
-                for q in digest["open_questions"]:
-                    parts.append(f"- {q}")
-                parts.append("")
-            if digest.get("action_items"):
-                parts.append("**下一步待办**")
-                for a in digest["action_items"]:
-                    owner = a.get("owner") or "待定"
-                    dl = a.get("deadline") or "待定"
-                    parts.append(f"- [ ] **{owner}**：{a.get('task', '')}（{dl}）")
-                parts.append("")
-
-        # Appendix B: Advisor Insights & Speakable Questions
-        if cards:
-            parts.extend(["---", "", "## 附录 B · 会中参谋洞察与追问参考", ""])
-            for idx, c in enumerate(reversed(cards), start=1):
-                r_s = c.get("range_start_ms")
-                r_e = c.get("range_end_ms")
-                span = ""
-                if r_s is not None:
-                    s_str = format_timestamp_ms(int(r_s))
-                    e_str = format_timestamp_ms(int(r_e if r_e is not None else r_s))
-                    span = f" `{s_str}–{e_str}`" if s_str != e_str else f" `{s_str}`"
-                parts.append(f"### {idx}. {c.get('topic_tag', '洞察')}{span}")
-                parts.append(c.get("insight_zh", ""))
-                parts.append("")
-                for qi, q in enumerate(c.get("questions") or [], start=1):
-                    parts.append(f"{qi}. {q.get('angle_zh', '')}")
-                    parts.append(f"   > \"{q.get('speakable_en', '')}\"")
-                if c.get("perspective_zh"):
-                    parts.append("")
-                    parts.append(f"**补充**：{c['perspective_zh']}")
-                parts.append("")
-
-        # Appendix C: Copilot Chat & Screenshot Q&A
-        if chats:
-            parts.extend(["---", "", "## 附录 C · 会中自由对话与图表追问记录", ""])
-            for msg in chats:
-                ts = _format_local_datetime(msg.get("created_at"))
-                if msg["role"] == "user":
-                    img_note = ""
-                    if msg.get("image_path"):
-                        img_name = Path(msg["image_path"]).name
-                        img_note = f" *(附截图：`05_背景文档与截图/{img_name}`)*"
-                    parts.append(f"#### 问（{ts}）{img_note}")
-                    parts.append(f"> {msg.get('content', '').strip()}")
-                    parts.append("")
-                else:
-                    parts.append(msg.get("content", "").strip())
-                    parts.append("")
-
+        # Offline fallback when no LLM review has been generated yet
+        speakers = {s["id"]: s for s in (snap.get("speakers") or [])}
+        offline = self._build_offline_review_markdown(
+            m, utts, speakers, snap.get("advisor_cards") or [], snap.get("glossary") or []
+        )
+        parts.append(offline)
         return "\n".join(parts).strip() + "\n"
 
     def build_bilingual_transcript_md(self, meeting_id: str) -> str:

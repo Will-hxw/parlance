@@ -22,6 +22,7 @@ from app.llm.json_repair import parse_structured, strip_thinking_blocks
 logger = logging.getLogger("meeting_ai.llm")
 
 SlotName = Literal["llm_refine", "llm_advisor", "llm_vision", "llm_audio"]
+ReasoningEffort = Literal["disabled", "low", "medium", "high", "xhigh", "max"]
 
 
 @dataclass
@@ -168,6 +169,7 @@ class LLMRouter:
         slot_override: LLMSlotConfig | None = None,
         retries: int = 2,
         fast_ping: bool = False,
+        reasoning_effort: ReasoningEffort | None = None,
     ) -> LLMResponse:
         slot = slot_override or self.get_slot(slot_name)
         if not slot.api_key.strip():
@@ -194,6 +196,7 @@ class LLMRouter:
                         max_tokens=max_tokens,
                         slot_name=slot_name,
                         fast_ping=fast_ping,
+                        reasoning_effort=reasoning_effort,
                     )
                 resp.latency_ms = int((time.perf_counter() - t0) * 1000)
                 return resp
@@ -223,6 +226,7 @@ class LLMRouter:
         temperature: float | None = None,
         max_tokens: int | None = None,
         slot_override: LLMSlotConfig | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
     ) -> tuple[Any, LLMResponse]:
         """Call LLM with JSON mode + automatic format-repair retry on schema failure."""
         resp = await self.complete(
@@ -232,6 +236,7 @@ class LLMRouter:
             temperature=temperature,
             max_tokens=max_tokens,
             slot_override=slot_override,
+            reasoning_effort=reasoning_effort,
         )
         try:
             parsed = parse_structured(resp.content, schema)
@@ -256,6 +261,7 @@ class LLMRouter:
                 max_tokens=max_tokens,
                 slot_override=slot_override,
                 retries=1,
+                reasoning_effort=reasoning_effort,
             )
             parsed = parse_structured(resp2.content, schema)
             # Combine usage
@@ -272,37 +278,56 @@ class LLMRouter:
         slot_name: SlotName,
         *,
         fast_ping: bool = False,
+        reasoning_effort: ReasoningEffort | None = None,
     ) -> None:
         """
-        Enable high-effort reasoning on MiniMax-M4 and DeepSeek official slots,
-        while keeping lightweight connectivity pings fast and respecting provider constraints.
+        Apply per-task reasoning_effort policy for DeepSeek and MiniMax official slots,
+        keeping latency-critical paths fast while reserving deeper reasoning for synthesis.
         """
         m_low = slot.model.lower()
         b_low = slot.base_url.lower()
         is_minimax = "minimax" in m_low or "minimaxi.com" in b_low or "minimax.io" in b_low
         is_deepseek = "deepseek" in m_low and "deepseek.com" in b_low
 
+        min_tokens_by_effort = {
+            "low": 4096,
+            "medium": 6144,
+            "high": 8192,
+            "xhigh": 10240,
+            "max": 12288,
+        }
+
         if is_minimax:
             # MiniMax requires temperature strictly within (0.0, 1.0]
             temp = float(payload.get("temperature") or 0.2)
             payload["temperature"] = max(0.01, min(1.0, temp))
             if not fast_ping and ("m4" in m_low or "m3" in m_low or "m2.7" in m_low):
-                payload["reasoning_effort"] = "high"
-                min_tokens = 4096 if slot_name == "llm_refine" else 6144
-                if int(payload.get("max_tokens") or 0) < min_tokens:
-                    payload["max_tokens"] = min_tokens
+                eff = reasoning_effort or ("low" if slot_name == "llm_refine" else "high")
+                if eff in ("xhigh", "max"):
+                    eff = "high"
+                if eff != "disabled":
+                    payload["reasoning_effort"] = eff
+                    min_tokens = min_tokens_by_effort.get(eff, 6144)
+                    if int(payload.get("max_tokens") or 0) < min_tokens:
+                        payload["max_tokens"] = min_tokens
             return
 
         if is_deepseek:
             if fast_ping:
                 payload["thinking"] = {"type": "disabled"}
                 return
-            if slot_name == "llm_refine" and not self.settings_mgr.current.pipeline.refine_thinking:
-                # Default fast mode (~0.9s) for live left-column cleanup & translation
+            if reasoning_effort is not None:
+                eff = reasoning_effort
+            elif slot_name == "llm_refine":
+                eff = "medium" if self.settings_mgr.current.pipeline.refine_thinking else "disabled"
+            else:
+                eff = "max"
+
+            if eff == "disabled":
                 payload["thinking"] = {"type": "disabled"}
                 return
-            payload["reasoning_effort"] = "high"
-            min_tokens = 4096 if slot_name == "llm_refine" else 6144
+            payload["reasoning_effort"] = eff
+            min_tokens = min_tokens_by_effort.get(eff, 12288)
             if int(payload.get("max_tokens") or 0) < min_tokens:
                 payload["max_tokens"] = min_tokens
 
@@ -313,14 +338,24 @@ class LLMRouter:
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_executor: Any = None,
+        max_tool_rounds: int = 3,
     ) -> AsyncIterator[tuple[str, str]]:
-        """Yield ('thinking' | 'content', text_chunk) pairs for responsive streaming UX."""
+        """Yield ('thinking' | 'status' | 'content', text_chunk) pairs, with optional progressive tool loop."""
         slot = self.get_slot(slot_name)
         if not slot.api_key.strip():
             raise LLMError(f"模型槽位 [{slot_name}] 尚未填写 API Key，请先在设置中心配置。")
 
         if slot.protocol != "openai":
-            resp = await self.complete(slot_name, messages, temperature=temperature, max_tokens=max_tokens)
+            resp = await self.complete(
+                slot_name,
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                reasoning_effort=reasoning_effort,
+            )
             yield ("content", resp.content)
             return
 
@@ -330,61 +365,245 @@ class LLMRouter:
             "Content-Type": "application/json",
             **slot.extra_headers,
         }
-        payload: dict[str, Any] = {
-            "model": slot.model.strip(),
-            "messages": messages,
-            "temperature": temperature if temperature is not None else slot.temperature,
-            "max_tokens": max_tokens or slot.max_tokens,
-            "stream": True,
-        }
-        if "omni" in slot.model.lower():
-            payload["modalities"] = ["text"]
-        self._apply_thinking_policy(payload, slot, slot_name)
-
-        async def _consume(resp_obj: httpx.Response) -> AsyncIterator[tuple[str, str]]:
-            async for line in resp_obj.aiter_lines():
-                if not line or not line.startswith("data:"):
-                    continue
-                data_str = line[5:].strip()
-                if data_str == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(data_str)
-                except json.JSONDecodeError:
-                    continue
-                choices = chunk.get("choices") or []
-                if not choices:
-                    continue
-                delta = choices[0].get("delta") or {}
-                reason_part = delta.get("reasoning_content")
-                if reason_part:
-                    yield ("thinking", reason_part)
-                text_part = delta.get("content")
-                if text_part:
-                    yield ("content", text_part)
-
+        working_msgs: list[dict[str, Any]] = list(messages)
+        use_tools = bool(tools and tool_executor)
         client = self._get_client(endpoint)
         req_timeout = httpx.Timeout(slot.timeout_sec, connect=15.0)
-        async with client.stream("POST", endpoint, headers=headers, json=payload, timeout=req_timeout) as r:
-            if r.status_code in (400, 422) and ("thinking" in payload or "reasoning_effort" in payload):
-                body = await r.aread()
-                b_low = body.decode("utf-8", errors="replace").lower()
-                if "thinking" in b_low or "reasoning_effort" in b_low:
-                    payload.pop("thinking", None)
-                    payload.pop("reasoning_effort", None)
-                    async with client.stream("POST", endpoint, headers=headers, json=payload, timeout=req_timeout) as r2:
-                        if r2.status_code >= 400:
-                            body2 = await r2.aread()
-                            raise _classify_http_error(r2.status_code, body2.decode("utf-8", errors="replace"))
-                        async for ev in _consume(r2):
-                            yield ev
-                    return
-                raise _classify_http_error(r.status_code, body.decode("utf-8", errors="replace"))
+
+        for round_idx in range(max_tool_rounds + 1):
+            payload: dict[str, Any] = {
+                "model": slot.model.strip(),
+                "messages": working_msgs,
+                "temperature": temperature if temperature is not None else slot.temperature,
+                "max_tokens": max_tokens or slot.max_tokens,
+                "stream": True,
+            }
+            if use_tools and round_idx < max_tool_rounds:
+                payload["tools"] = tools
+                payload["tool_choice"] = "auto"
+            if "omni" in slot.model.lower():
+                payload["modalities"] = ["text"]
+            self._apply_thinking_policy(payload, slot, slot_name, reasoning_effort=reasoning_effort)
+
+            round_content: list[str] = []
+            round_thinking: list[str] = []
+            tool_calls_acc: dict[int, dict[str, Any]] = {}
+
+            async def _consume(resp_obj: httpx.Response) -> AsyncIterator[tuple[str, str]]:
+                async for line in resp_obj.aiter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    reason_part = delta.get("reasoning_content")
+                    if reason_part:
+                        round_thinking.append(reason_part)
+                        yield ("thinking", reason_part)
+                    tcs = delta.get("tool_calls")
+                    if tcs and isinstance(tcs, list):
+                        for tc in tcs:
+                            idx = int(tc.get("index", 0))
+                            entry = tool_calls_acc.setdefault(
+                                idx,
+                                {
+                                    "id": "",
+                                    "type": "function",
+                                    "function": {"name": "", "arguments": ""},
+                                },
+                            )
+                            if tc.get("id"):
+                                entry["id"] = str(tc["id"])
+                            fn = tc.get("function") or {}
+                            if fn.get("name"):
+                                entry["function"]["name"] += str(fn["name"])
+                            if fn.get("arguments"):
+                                entry["function"]["arguments"] += str(fn["arguments"])
+                    text_part = delta.get("content")
+                    if text_part:
+                        round_content.append(text_part)
+                        yield ("content", text_part)
+
+            async with client.stream("POST", endpoint, headers=headers, json=payload, timeout=req_timeout) as r:
+                if r.status_code in (400, 422) and ("thinking" in payload or "reasoning_effort" in payload):
+                    body = await r.aread()
+                    b_low = body.decode("utf-8", errors="replace").lower()
+                    if "thinking" in b_low or "reasoning_effort" in b_low:
+                        payload.pop("thinking", None)
+                        payload.pop("reasoning_effort", None)
+                        async with client.stream("POST", endpoint, headers=headers, json=payload, timeout=req_timeout) as r2:
+                            if r2.status_code >= 400:
+                                body2 = await r2.aread()
+                                raise _classify_http_error(r2.status_code, body2.decode("utf-8", errors="replace"))
+                            async for ev in _consume(r2):
+                                yield ev
+                    else:
+                        raise _classify_http_error(r.status_code, body.decode("utf-8", errors="replace"))
+                elif r.status_code >= 400:
+                    body = await r.aread()
+                    raise _classify_http_error(r.status_code, body.decode("utf-8", errors="replace"))
+                else:
+                    async for ev in _consume(r):
+                        yield ev
+
+            if not tool_calls_acc or not use_tools or round_idx >= max_tool_rounds:
+                return
+
+            ordered_calls = [tool_calls_acc[i] for i in sorted(tool_calls_acc.keys())]
+            assistant_msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": "".join(round_content) or None,
+                "tool_calls": ordered_calls,
+            }
+            if round_thinking:
+                assistant_msg["reasoning_content"] = "".join(round_thinking)
+            working_msgs.append(assistant_msg)
+
+            for tc in ordered_calls:
+                fn_name = tc["function"]["name"]
+                raw_args = tc["function"]["arguments"] or "{}"
+                try:
+                    parsed_args = json.loads(raw_args)
+                except Exception:
+                    parsed_args = {}
+                result_text, status_hint = await tool_executor(fn_name, parsed_args)
+                if status_hint:
+                    yield ("status", status_hint)
+                working_msgs.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc["id"] or f"call_{round_idx}_{fn_name}",
+                        "content": result_text,
+                    }
+                )
+
+    async def complete_structured_with_tools(
+        self,
+        slot_name: SlotName,
+        messages: list[dict[str, Any]],
+        schema: type[BaseModel],
+        *,
+        tools: list[dict[str, Any]],
+        tool_executor: Any,
+        max_tool_rounds: int = 3,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
+    ) -> tuple[Any, LLMResponse]:
+        """Run optional progressive-disclosure tool calls first, then return strict validated JSON."""
+        slot = self.get_slot(slot_name)
+        if slot.protocol != "openai" or not tools:
+            return await self.complete_structured(
+                slot_name,
+                messages,
+                schema,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                reasoning_effort=reasoning_effort,
+            )
+
+        endpoint = _normalize_openai_endpoint(slot.base_url)
+        headers = {
+            "Authorization": f"Bearer {slot.api_key.strip()}",
+            "Content-Type": "application/json",
+            **slot.extra_headers,
+        }
+        client = self._get_client(endpoint)
+        req_timeout = httpx.Timeout(slot.timeout_sec, connect=15.0)
+        working_msgs: list[dict[str, Any]] = list(messages)
+        total_usage = LLMUsage()
+
+        for round_idx in range(max_tool_rounds):
+            payload: dict[str, Any] = {
+                "model": slot.model.strip(),
+                "messages": working_msgs,
+                "temperature": temperature if temperature is not None else slot.temperature,
+                "max_tokens": max_tokens or slot.max_tokens,
+                "tools": tools,
+                "tool_choice": "auto",
+            }
+            self._apply_thinking_policy(payload, slot, slot_name, reasoning_effort=reasoning_effort)
+            r = await client.post(endpoint, headers=headers, json=payload, timeout=req_timeout)
             if r.status_code >= 400:
-                body = await r.aread()
-                raise _classify_http_error(r.status_code, body.decode("utf-8", errors="replace"))
-            async for ev in _consume(r):
-                yield ev
+                break
+            data = self._parse_json_response(r)
+            choices = data.get("choices") or []
+            if not choices:
+                break
+            msg = choices[0].get("message") or {}
+            u_raw = data.get("usage") or {}
+            pt = int(u_raw.get("prompt_tokens") or 0)
+            ct = int(u_raw.get("completion_tokens") or 0)
+            cached = int(
+                u_raw.get("prompt_cache_hit_tokens")
+                or (u_raw.get("prompt_tokens_details") or {}).get("cached_tokens")
+                or 0
+            )
+            total_usage.prompt_tokens += pt
+            total_usage.completion_tokens += ct
+            total_usage.cached_tokens += cached
+            total_usage.estimated_cost_usd += _estimate_cost_usd(slot.model, pt, ct, cached)
+
+            tcs = msg.get("tool_calls") or []
+            if not tcs:
+                # Model answered directly without needing more tool calls
+                content = strip_thinking_blocks(msg.get("content") or "")
+                try:
+                    parsed = parse_structured(content, schema)
+                    return parsed, LLMResponse(
+                        content=content,
+                        reasoning_content=msg.get("reasoning_content") or "",
+                        usage=total_usage,
+                        model=slot.model,
+                    )
+                except Exception:
+                    break
+
+            assistant_turn: dict[str, Any] = {
+                "role": "assistant",
+                "content": msg.get("content"),
+                "tool_calls": tcs,
+            }
+            if msg.get("reasoning_content"):
+                assistant_turn["reasoning_content"] = msg["reasoning_content"]
+            working_msgs.append(assistant_turn)
+            for tc in tcs:
+                fn = tc.get("function") or {}
+                fn_name = str(fn.get("name") or "")
+                try:
+                    args = json.loads(fn.get("arguments") or "{}")
+                except Exception:
+                    args = {}
+                res_txt, _ = await tool_executor(fn_name, args)
+                working_msgs.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": str(tc.get("id") or f"call_{round_idx}"),
+                        "content": res_txt,
+                    }
+                )
+
+        parsed, final_resp = await self.complete_structured(
+            slot_name,
+            working_msgs,
+            schema,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+        )
+        final_resp.usage.prompt_tokens += total_usage.prompt_tokens
+        final_resp.usage.completion_tokens += total_usage.completion_tokens
+        final_resp.usage.cached_tokens += total_usage.cached_tokens
+        final_resp.usage.estimated_cost_usd += total_usage.estimated_cost_usd
+        return parsed, final_resp
 
     async def stream_chat(
         self,
@@ -393,10 +612,15 @@ class LLMRouter:
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
     ) -> AsyncIterator[str]:
         """Yield incremental content text chunks (backwards-compatible wrapper)."""
         async for kind, chunk in self.stream_chat_events(
-            slot_name, messages, temperature=temperature, max_tokens=max_tokens
+            slot_name,
+            messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
         ):
             if kind == "content":
                 yield chunk
@@ -413,6 +637,7 @@ class LLMRouter:
         max_tokens: int | None,
         slot_name: SlotName = "llm_refine",
         fast_ping: bool = False,
+        reasoning_effort: ReasoningEffort | None = None,
     ) -> LLMResponse:
         endpoint = _normalize_openai_endpoint(slot.base_url)
         headers = {
@@ -428,7 +653,13 @@ class LLMRouter:
         }
         if "omni" in slot.model.lower():
             payload["modalities"] = ["text"]
-        self._apply_thinking_policy(payload, slot, slot_name, fast_ping=fast_ping)
+        self._apply_thinking_policy(
+            payload,
+            slot,
+            slot_name,
+            fast_ping=fast_ping,
+            reasoning_effort=reasoning_effort,
+        )
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
 

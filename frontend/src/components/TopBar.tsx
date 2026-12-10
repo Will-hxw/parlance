@@ -24,7 +24,13 @@ import { SelectPicker } from './SelectPicker';
 const MODE_LABELS: Record<AudioMode, string> = {
   dual: '双路',
   system: '系统',
-  mic: '麦克风',
+  mic: '线下麦',
+};
+
+const MODE_HINTS: Record<AudioMode, string> = {
+  dual: '线上戴耳机：己方麦 + 系统远端双路独立识别',
+  system: '仅录电脑系统声音，自动区分多位远端说话人',
+  mic: '线下会议室：单麦自动按声纹区分多位现场说话人',
 };
 
 function LevelPill({ level, active, label }: { level: number; active: boolean; label: string }) {
@@ -414,7 +420,7 @@ export const TopBar: React.FC = () => {
               </div>
 
               <div
-                className="mb-3 grid grid-cols-3 gap-1 rounded-[12px] p-1"
+                className="mb-2 grid grid-cols-3 gap-1 rounded-[12px] p-1"
                 style={{ background: 'var(--surface)' }}
               >
                 {(['dual', 'system', 'mic'] as AudioMode[]).map((m) => (
@@ -434,6 +440,9 @@ export const TopBar: React.FC = () => {
                   </button>
                 ))}
               </div>
+              <p className="mb-3 px-0.5 text-[11px] leading-snug" style={{ color: 'var(--ink-muted)' }}>
+                {MODE_HINTS[audioMode]}
+              </p>
 
               {(audioMode === 'mic' || audioMode === 'dual') && (
                 <div className="mb-2.5">

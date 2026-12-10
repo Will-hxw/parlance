@@ -1,9 +1,22 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, Copy, Download, FileArchive, FileAudio, Loader2, RefreshCw, Sparkles } from 'lucide-react';
+import {
+  AlertTriangle,
+  Check,
+  Copy,
+  Download,
+  FileArchive,
+  FileAudio,
+  Loader2,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+} from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { api } from '../api/client';
 import { useMeetingStore } from '../stores/meetingStore';
+import type { AdvisorQuestion, DigestNode } from '../types/meeting';
 import { MarkdownBlock } from './MarkdownBlock';
+import { RichInlineText } from './RichInlineText';
 
 function formatRecTime(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -45,34 +58,61 @@ function tailSnippet(text: string, maxLen = 72): string {
   return '…' + clean.slice(-maxLen);
 }
 
+const NODE_TAG_META: Record<
+  Exclude<NonNullable<DigestNode['tag']>, ''>,
+  { label: string; bg: string; fg: string; dot: string }
+> = {
+  core: { label: '核心', bg: 'var(--selected-fill)', fg: 'var(--selected-ink)', dot: 'var(--selected-badge)' },
+  decision: { label: '拍板', bg: 'var(--correct-fill)', fg: 'var(--correct-ink)', dot: 'var(--correct-badge)' },
+  metric: { label: '指标', bg: 'var(--spk-plum-bg)', fg: 'var(--spk-plum-fg)', dot: 'var(--spk-plum-fg)' },
+  risk: { label: '风险', bg: 'var(--missed-fill)', fg: 'var(--missed-ink)', dot: 'var(--missed-badge)' },
+  tension: { label: '分歧', bg: 'var(--wrong-fill)', fg: 'var(--wrong-ink)', dot: 'var(--wrong-badge)' },
+};
+
+const TOPIC_STATUS_META: Record<
+  'active' | 'concluded' | 'revisited',
+  { label: string; bg: string; fg: string }
+> = {
+  active: { label: '讨论中', bg: 'var(--selected-fill)', fg: 'var(--selected-ink)' },
+  revisited: { label: '回绕补充', bg: 'var(--missed-fill)', fg: 'var(--missed-ink)' },
+  concluded: { label: '已收敛', bg: 'var(--correct-fill)', fg: 'var(--correct-ink)' },
+};
+
+const QUESTION_KIND_META: Record<
+  NonNullable<AdvisorQuestion['kind']>,
+  { label: string; bg: string; fg: string }
+> = {
+  unclear: { label: '没讲清', bg: 'var(--selected-fill)', fg: 'var(--selected-ink)' },
+  risk: { label: '风险盲区', bg: 'var(--missed-fill)', fg: 'var(--missed-ink)' },
+  contradiction: { label: '前后矛盾', bg: 'var(--wrong-fill)', fg: 'var(--wrong-ink)' },
+  followup: { label: '顺势追问', bg: 'var(--correct-fill)', fg: 'var(--correct-ink)' },
+};
+
 export const AdvisorPanel: React.FC = () => {
   const {
     meeting,
-    settings,
     advisorCards,
     latestDigest,
     advisorTab,
     setAdvisorTab,
     setMeeting,
-    setSettings,
     highlightUtterance,
     pushToast,
   } = useMeetingStore(
     useShallow((s) => ({
       meeting: s.meeting,
-      settings: s.settings,
       advisorCards: s.advisorCards,
       latestDigest: s.latestDigest,
       advisorTab: s.advisorTab,
       setAdvisorTab: s.setAdvisorTab,
       setMeeting: s.setMeeting,
-      setSettings: s.setSettings,
       highlightUtterance: s.highlightUtterance,
       pushToast: s.pushToast,
     }))
   );
 
   const [advisorBusy, setAdvisorBusy] = useState(false);
+  const [advisorFocusHint, setAdvisorFocusHint] = useState('');
   const [digestBusy, setDigestBusy] = useState(false);
   const [reviewBusy, setReviewBusy] = useState(false);
   const [archiveBusy, setArchiveBusy] = useState(false);
@@ -92,30 +132,36 @@ export const AdvisorPanel: React.FC = () => {
 
   if (!meeting) return null;
 
-  const autoPush = settings?.pipeline.advisor_auto_push ?? true;
-
-  const handleToggleAutoPush = async () => {
-    if (!settings) return;
-    const prev = settings;
-    const next = {
-      ...settings,
-      pipeline: { ...settings.pipeline, advisor_auto_push: !autoPush },
-    };
-    setSettings(next);
-    try {
-      await api.saveSettings({ pipeline: next.pipeline });
-    } catch (err) {
-      setSettings(prev);
-      pushToast('error', `切换自动推送失败：${(err as Error).message}`);
+  const jumpToTimeMs = (ms: number) => {
+    const list = useMeetingStore.getState().utterances;
+    if (!list.length) return;
+    let best = list[0];
+    let bestDist = Infinity;
+    for (const u of list) {
+      if (ms >= u.start_ms && ms <= Math.max(u.end_ms, u.start_ms + 1500)) {
+        best = u;
+        break;
+      }
+      const dist = Math.abs(u.start_ms - ms);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = u;
+      }
     }
+    if (best) highlightUtterance(best.id);
   };
 
   const handleTriggerAdvisor = async () => {
     if (advisorBusy) return;
     setAdvisorBusy(true);
     setAdvisorTab('advisor');
+    const hint = advisorFocusHint.trim();
     try {
-      await api.triggerAdvisor(meeting.id, { trigger_type: 'manual' });
+      await api.triggerAdvisor(meeting.id, {
+        trigger_type: 'manual',
+        action_hint: hint,
+      });
+      if (hint) setAdvisorFocusHint('');
     } catch (err) {
       pushToast('error', (err as Error).message);
     } finally {
@@ -271,32 +317,19 @@ export const AdvisorPanel: React.FC = () => {
 
         <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
           {advisorTab === 'advisor' && (
-            <>
-              <label
-                className="flex shrink-0 cursor-pointer items-center gap-1.5 text-[12px]"
-                style={{ color: 'var(--ink-secondary)' }}
-              >
-                <input
-                  type="checkbox"
-                  checked={autoPush}
-                  onChange={handleToggleAutoPush}
-                  className="accent-[var(--selected-badge)]"
-                />
-                <span>自动</span>
-              </label>
-              <button
-                disabled={advisorBusy}
-                onClick={handleTriggerAdvisor}
-                className="tactile btn-cta inline-flex h-8 shrink-0 items-center gap-1 rounded-[10px] px-2.5 text-[12px] font-medium"
-              >
-                {advisorBusy ? (
-                  <Loader2 size={12} className="animate-spin" />
-                ) : (
-                  <Sparkles size={12} />
-                )}
-                <span>分析</span>
-              </button>
-            </>
+            <button
+              disabled={advisorBusy}
+              onClick={handleTriggerAdvisor}
+              title="基于全场至今完整记录，理清上次参谋以来的核心进展、潜台词风险与值得追问的问题"
+              className="tactile btn-cta inline-flex h-8 shrink-0 items-center gap-1.5 rounded-[10px] px-3 text-[12px] font-medium"
+            >
+              {advisorBusy ? (
+                <Loader2 size={12} className="animate-spin" />
+              ) : (
+                <Sparkles size={12} />
+              )}
+              <span>{advisorBusy ? '把关中…' : '理清 & 把关'}</span>
+            </button>
           )}
           {advisorTab === 'digest' && (
             <button
@@ -305,7 +338,7 @@ export const AdvisorPanel: React.FC = () => {
               className="tactile btn-surface inline-flex h-8 shrink-0 items-center gap-1 rounded-[10px] px-2.5 text-[12px] font-medium"
             >
               <RefreshCw size={12} className={digestBusy ? 'animate-spin' : ''} />
-              <span>刷新</span>
+              <span>{digestBusy ? '更新中…' : '刷新'}</span>
             </button>
           )}
         </div>
@@ -313,124 +346,330 @@ export const AdvisorPanel: React.FC = () => {
 
       {/* Main Content — 100% dedicated vertical canvas */}
       <div className="flex-1 overflow-y-auto px-4 pb-5">
-        {/* TAB 1: Advisor */}
+        {/* TAB 1: Active On-Demand Advisor (v2) */}
         {advisorTab === 'advisor' && (
           <div className="space-y-3">
+            {/* Ultra-lightweight optional focus bar */}
+            <div className="flex items-center gap-1.5">
+              <input
+                value={advisorFocusHint}
+                onChange={(e) => setAdvisorFocusHint(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === 'Enter' && !advisorBusy) handleTriggerAdvisor();
+                }}
+                placeholder="可选：想让参谋侧重把关什么？留空直接理清上次至今进展"
+                className="input-flat h-8.5 px-3 text-[12px]"
+              />
+            </div>
+
+            {advisorBusy && (
+              <div
+                className="flex items-center gap-2 rounded-[14px] px-4 py-3 text-[12.5px] font-medium"
+                style={{ background: 'var(--advisor-latest-bg)', color: 'var(--missed-ink)' }}
+              >
+                <Loader2 size={13} className="animate-spin shrink-0" />
+                <span>正在结合全场实录与背景文档深度把关…</span>
+              </div>
+            )}
+
             {advisorCards.length === 0 ? (
               <div
                 className="rounded-[16px] p-7 text-center"
                 style={{ background: 'var(--surface)' }}
               >
                 <p className="text-[14px] font-medium" style={{ color: 'var(--ink-primary)' }}>
-                  参谋待命
+                  随时按需把关
                 </p>
-                <p className="mt-1.5 text-[12.5px]" style={{ color: 'var(--ink-muted)' }}>
-                  发言沉淀后自动提炼要点与英文追问
+                <p className="mt-1.5 text-[12.5px] leading-relaxed" style={{ color: 'var(--ink-muted)' }}>
+                  听糊涂、准备提问或想查漏补缺时，点右上角「理清 & 把关」
+                  <br />
+                  结合全场上下文分块理顺逻辑、点破潜台词与前后矛盾
                 </p>
               </div>
             ) : (
-              advisorCards.map((card) => (
-                <article
-                  key={card.id}
-                  className="rounded-[16px] p-[18px]"
-                  style={{ background: 'var(--surface)' }}
-                >
-                  <div className="mb-3 flex items-center justify-between gap-2">
-                    <span
-                      className="truncate rounded-[8px] px-2 py-0.5 text-[11.5px] font-semibold"
-                      style={{ background: 'var(--selected-fill)', color: 'var(--selected-ink)' }}
-                    >
-                      {card.topic_tag || '洞察'}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const firstId = card.source_utterance_ids?.[0];
-                        if (firstId) highlightUtterance(firstId);
-                      }}
-                      title={`对应录音区间（覆盖 ${card.source_utterance_ids?.length || 0} 条发言 · 生成于 ${formatLocalClock(card.created_at)}），点击定位左侧原文`}
-                      className="tactile font-mono-meta shrink-0 rounded-[7px] bg-transparent px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-canvas)]"
-                      style={{ color: 'var(--ink-muted)' }}
-                    >
-                      {formatCardSpan(card)}
-                    </button>
-                  </div>
+              advisorCards.map((card, cardIdx) => {
+                const isLatest = cardIdx === 0;
+                const innerBg = isLatest ? 'var(--advisor-latest-inner)' : 'var(--bg-canvas)';
+                const hasSections = Array.isArray(card.sections) && card.sections.length > 0;
+                const hasGaps = Array.isArray(card.gaps_and_advice) && card.gaps_and_advice.length > 0;
 
-                  <p className="text-[14px] leading-[1.78]" style={{ color: 'var(--ink-primary)' }}>
-                    {card.insight_zh}
-                  </p>
-
-                  {card.questions && card.questions.length > 0 && (
-                    <div className="mt-4 space-y-3">
-                      <div
-                        className="text-[11px] font-medium tracking-wide"
-                        style={{ color: 'var(--ink-muted)' }}
-                      >
-                        建议追问
+                return (
+                  <article
+                    key={card.id}
+                    className="space-y-3.5 rounded-[16px] p-[18px] transition-colors"
+                    style={{
+                      background: isLatest ? 'var(--advisor-latest-bg)' : 'var(--surface)',
+                      boxShadow: isLatest ? 'inset 0 0 0 1px var(--advisor-latest-border)' : 'none',
+                    }}
+                  >
+                    {/* Card Header */}
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        {isLatest && (
+                          <span
+                            className="shrink-0 rounded-[6px] px-1.5 py-0.5 text-[10.5px] font-semibold"
+                            style={{ background: 'var(--missed-badge)', color: '#ffffff' }}
+                          >
+                            最新
+                          </span>
+                        )}
+                        <span
+                          className="truncate rounded-[8px] px-2 py-0.5 text-[11.5px] font-semibold"
+                          style={{
+                            background: isLatest ? 'var(--advisor-latest-inner)' : 'var(--selected-fill)',
+                            color: isLatest ? 'var(--ink-primary)' : 'var(--selected-ink)',
+                          }}
+                        >
+                          {card.topic_tag || '阶段把关'}
+                        </span>
                       </div>
-                      {card.questions.map((q, idx) => {
-                        const copyId = `${card.id}-${idx}`;
-                        return (
-                          <div key={copyId} className="space-y-1.5">
-                            <p
-                              className="text-[12.5px] leading-[1.65]"
-                              style={{ color: 'var(--ink-secondary)' }}
-                            >
-                              {idx + 1}. {q.angle_zh}
-                            </p>
-                            <div
-                              className="relative rounded-[12px] py-3 pl-3.5 pr-10"
-                              style={{ background: 'var(--bg-canvas)' }}
-                            >
-                              <p
-                                className="text-[14px] font-medium leading-[1.62]"
-                                style={{ color: 'var(--ink-primary)' }}
-                              >
-                                “{q.speakable_en}”
-                              </p>
-                              <button
-                                onClick={() => handleCopyText(copyId, q.speakable_en)}
-                                title="复制"
-                                className="tactile absolute right-2 top-2.5 rounded-[8px] bg-transparent p-1.5 hover:bg-[var(--surface)]"
-                                style={{ color: 'var(--ink-muted)' }}
-                              >
-                                {copiedKey === copyId ? (
-                                  <Check size={14} style={{ color: 'var(--correct-badge)' }} />
-                                ) : (
-                                  <Copy size={14} />
-                                )}
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  {card.perspective_zh && (
-                    <div
-                      className="mt-4 pt-3 text-[12.5px] leading-[1.72]"
-                      style={{
-                        color: 'var(--ink-secondary)',
-                        borderTop: '1px solid var(--divider)',
-                      }}
-                    >
-                      <span
-                        className="mr-1.5 font-semibold"
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const firstId = card.source_utterance_ids?.[0];
+                          if (firstId) highlightUtterance(firstId);
+                          else if (card.range_start_ms != null) jumpToTimeMs(card.range_start_ms);
+                        }}
+                        title={`对应进展区间（覆盖 ${card.source_utterance_ids?.length || 0} 条发言 · ${formatLocalClock(card.created_at)}），点击定位左侧原文`}
+                        className="tactile font-mono-meta shrink-0 rounded-[7px] bg-transparent px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-canvas)]"
                         style={{ color: 'var(--ink-muted)' }}
                       >
-                        补充
-                      </span>
-                      {card.perspective_zh}
+                        {formatCardSpan(card)}
+                      </button>
                     </div>
-                  )}
-                </article>
-              ))
+
+                    {/* Overview */}
+                    <p className="m-0 text-[13.5px] leading-[1.72]" style={{ color: 'var(--ink-primary)' }}>
+                      <RichInlineText text={card.insight_zh} onJumpTimeMs={jumpToTimeMs} />
+                    </p>
+
+                    {/* Distinct Topic Sections (v2) */}
+                    {hasSections && (
+                      <div className="space-y-2.5">
+                        {card.sections!.map((sec, si) => (
+                          <div
+                            key={si}
+                            className="space-y-2 rounded-[13px] p-3.5"
+                            style={{ background: innerBg }}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="flex min-w-0 items-baseline gap-2">
+                                <span
+                                  className="font-mono-meta shrink-0 rounded-[6px] px-1.5 py-0.5 text-[10.5px] font-semibold"
+                                  style={{ background: 'var(--selected-fill)', color: 'var(--selected-ink)' }}
+                                >
+                                  {String(si + 1).padStart(2, '0')}
+                                </span>
+                                <h4
+                                  className="m-0 text-[13.5px] font-semibold leading-snug"
+                                  style={{ color: 'var(--ink-primary)' }}
+                                >
+                                  {sec.title}
+                                </h4>
+                              </div>
+                              {sec.time_range && (
+                                <button
+                                  type="button"
+                                  onClick={() => jumpToTimeMs(sec.start_ms || 0)}
+                                  title="点击跳到左侧对应录音位置"
+                                  className="tactile font-mono-meta shrink-0 rounded-[6px] px-1.5 py-0.5 text-[10.5px]"
+                                  style={{ background: 'var(--surface)', color: 'var(--ink-muted)' }}
+                                >
+                                  {sec.time_range}
+                                </button>
+                              )}
+                            </div>
+
+                            <p
+                              className="m-0 text-[13px] leading-[1.68]"
+                              style={{ color: 'var(--ink-primary)' }}
+                            >
+                              <RichInlineText text={sec.tldr} onJumpTimeMs={jumpToTimeMs} />
+                            </p>
+
+                            {sec.logic_points && sec.logic_points.length > 0 && (
+                              <ul
+                                className="m-0 list-none space-y-1.5 p-0 text-[12.5px] leading-[1.68]"
+                                style={{ color: 'var(--ink-body)' }}
+                              >
+                                {sec.logic_points.map((pt, pi) => (
+                                  <li key={pi} className="flex items-start gap-2">
+                                    <span
+                                      className="mt-[8px] h-[5px] w-[5px] shrink-0 rounded-full"
+                                      style={{ background: 'var(--selected-badge)', opacity: 0.75 }}
+                                    />
+                                    <span>
+                                      <RichInlineText text={pt} onJumpTimeMs={jumpToTimeMs} />
+                                    </span>
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+
+                            {/* Subtext / Contradictions / Risks embedded right inside the topic analysis */}
+                            {sec.subtext_and_risks && sec.subtext_and_risks.length > 0 && (
+                              <div
+                                className="space-y-1 rounded-[10px] px-3 py-2 text-[12px] leading-[1.64]"
+                                style={{
+                                  background: 'var(--missed-fill)',
+                                  borderLeft: '2.5px solid var(--missed-badge)',
+                                  color: 'var(--ink-body)',
+                                }}
+                              >
+                                <div
+                                  className="flex items-center gap-1 text-[11px] font-semibold"
+                                  style={{ color: 'var(--missed-ink)' }}
+                                >
+                                  <AlertTriangle size={11} />
+                                  <span>潜台词 · 风险与矛盾</span>
+                                </div>
+                                {sec.subtext_and_risks.map((rk, ri) => (
+                                  <div key={ri}>
+                                    <RichInlineText text={rk} onJumpTimeMs={jumpToTimeMs} />
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Meeting Gaps & Advice */}
+                    {hasGaps && (
+                      <div
+                        className="space-y-1.5 rounded-[12px] px-3.5 py-2.5"
+                        style={{ background: innerBg }}
+                      >
+                        <div
+                          className="flex items-center gap-1.5 text-[11.5px] font-semibold"
+                          style={{ color: 'var(--selected-ink)' }}
+                        >
+                          <ShieldCheck size={12} />
+                          <span>把关提醒 · 还没讲清或容易漏的点</span>
+                        </div>
+                        <ul
+                          className="m-0 list-none space-y-1 p-0 text-[12.5px] leading-[1.65]"
+                          style={{ color: 'var(--ink-body)' }}
+                        >
+                          {card.gaps_and_advice!.map((g, gi) => (
+                            <li key={gi} className="flex items-start gap-1.5">
+                              <span className="shrink-0 opacity-60">•</span>
+                              <span>
+                                <RichInlineText text={g} onJumpTimeMs={jumpToTimeMs} />
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {/* 0..N Bilingual Questions (hidden completely when empty!) */}
+                    {card.questions && card.questions.length > 0 && (
+                      <div className="space-y-2.5 pt-0.5">
+                        <div
+                          className="text-[11.5px] font-semibold tracking-wide"
+                          style={{ color: 'var(--ink-muted)' }}
+                        >
+                          值得追问（{card.questions.length}）
+                        </div>
+                        {card.questions.map((q, idx) => {
+                          const copyEnId = `${card.id}-en-${idx}`;
+                          const copyZhId = `${card.id}-zh-${idx}`;
+                          const kindMeta = q.kind ? QUESTION_KIND_META[q.kind] : null;
+                          return (
+                            <div
+                              key={`${card.id}-q-${idx}`}
+                              className="space-y-2 rounded-[13px] p-3"
+                              style={{ background: innerBg }}
+                            >
+                              <div className="flex items-start gap-1.5 text-[12.5px] leading-[1.6]">
+                                {kindMeta && (
+                                  <span
+                                    className="mt-[2px] shrink-0 rounded-[5px] px-1.5 py-[1px] text-[10px] font-semibold"
+                                    style={{ background: kindMeta.bg, color: kindMeta.fg }}
+                                  >
+                                    {kindMeta.label}
+                                  </span>
+                                )}
+                                <span style={{ color: 'var(--ink-secondary)' }}>
+                                  <RichInlineText text={q.angle_zh} onJumpTimeMs={jumpToTimeMs} />
+                                </span>
+                              </div>
+
+                              {q.ask_zh && (
+                                <div
+                                  className="relative rounded-[10px] py-2 pl-3 pr-9 text-[13px] leading-[1.58]"
+                                  style={{ background: 'var(--surface)', color: 'var(--ink-primary)' }}
+                                >
+                                  <span>{q.ask_zh}</span>
+                                  <button
+                                    onClick={() => handleCopyText(copyZhId, q.ask_zh!)}
+                                    title="复制中文问法"
+                                    className="tactile absolute right-1.5 top-1.5 rounded-[7px] bg-transparent p-1.5 hover:bg-[var(--bg-canvas)]"
+                                    style={{ color: 'var(--ink-muted)' }}
+                                  >
+                                    {copiedKey === copyZhId ? (
+                                      <Check size={13} style={{ color: 'var(--correct-badge)' }} />
+                                    ) : (
+                                      <Copy size={13} />
+                                    )}
+                                  </button>
+                                </div>
+                              )}
+
+                              <div
+                                className="relative rounded-[10px] py-2.5 pl-3 pr-9"
+                                style={{
+                                  background: isLatest ? 'var(--surface)' : 'var(--selected-fill)',
+                                }}
+                              >
+                                <p
+                                  className="m-0 text-[13.5px] font-medium leading-[1.58]"
+                                  style={{ color: 'var(--ink-primary)' }}
+                                >
+                                  “{q.speakable_en}”
+                                </p>
+                                <button
+                                  onClick={() => handleCopyText(copyEnId, q.speakable_en)}
+                                  title="复制英文口语"
+                                  className="tactile absolute right-1.5 top-2 rounded-[7px] bg-transparent p-1.5 hover:bg-[var(--bg-canvas)]"
+                                  style={{ color: 'var(--ink-muted)' }}
+                                >
+                                  {copiedKey === copyEnId ? (
+                                    <Check size={13} style={{ color: 'var(--correct-badge)' }} />
+                                  ) : (
+                                    <Copy size={13} />
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* Legacy v1 fallback ONLY for old pre-upgrade cards */}
+                    {!card.is_v2 && card.perspective_zh && (
+                      <div
+                        className="pt-2.5 text-[12.5px] leading-[1.68]"
+                        style={{
+                          color: 'var(--ink-secondary)',
+                          borderTop: '1px solid var(--divider)',
+                        }}
+                      >
+                        {card.perspective_zh}
+                      </div>
+                    )}
+                  </article>
+                );
+              })
             )}
           </div>
         )}
 
-        {/* TAB 2: Live Digest */}
+        {/* TAB 2: Noise-Filtered Topic-Clustered Meeting Memory */}
         {advisorTab === 'digest' && (
           <div className="space-y-3">
             {!latestDigest ? (
@@ -439,171 +678,290 @@ export const AdvisorPanel: React.FC = () => {
                 style={{ background: 'var(--surface)' }}
               >
                 <p className="text-[14px] font-medium" style={{ color: 'var(--ink-primary)' }}>
-                  暂无脉络
+                  暂无会议脉络
                 </p>
-                <p className="mt-1.5 text-[12.5px]" style={{ color: 'var(--ink-muted)' }}>
-                  点击右上角刷新生成
+                <p className="mt-1.5 text-[12.5px] leading-relaxed" style={{ color: 'var(--ink-muted)' }}>
+                  会议中每 5 分钟自动过滤闲聊并沉淀按议题聚类的层次 Memory
+                  <br />
+                  也可随时点右上角立即刷新
                 </p>
               </div>
             ) : (
-              <div className="space-y-5 rounded-[16px] p-[18px]" style={{ background: 'var(--surface)' }}>
-                {/* Main Thread Header */}
-                <div
-                  className="pb-3.5"
-                  style={{ borderBottom: '1px solid var(--divider)' }}
-                >
-                  <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                    <span>会议主线</span>
-                    <span className="font-mono-meta">
-                      {latestDigest.covered_end_ms !== undefined && latestDigest.covered_end_ms !== null
-                        ? `至 ${formatRecTime(latestDigest.covered_end_ms)} · `
-                        : ''}
-                      v{latestDigest.version}
-                    </span>
-                  </div>
-                  <p className="mt-1.5 text-[15px] font-semibold leading-[1.45]" style={{ color: 'var(--ink-primary)' }}>
-                    {latestDigest.current_topic}
-                  </p>
-                </div>
+              (() => {
+                const isTree =
+                  Boolean(latestDigest.is_memory_tree) ||
+                  latestDigest.key_points.some((kp) => Array.isArray(kp.nodes) && kp.nodes.length > 0);
+                const anchors = isTree
+                  ? latestDigest.anchors && latestDigest.anchors.length > 0
+                    ? latestDigest.anchors
+                    : latestDigest.consensus
+                  : [];
 
-                {/* Chronological Logic Flow (no Speaker 1/2 stacking) */}
-                {latestDigest.key_points.length > 0 && (
-                  <div className="relative space-y-4 pl-4">
-                    <div
-                      className="absolute bottom-2 left-[5px] top-2 w-[1.5px] rounded-full"
-                      style={{ background: 'var(--progress-track)' }}
-                    />
-                    {latestDigest.key_points.map((kp, i) => {
-                      const isStructured = Boolean(kp.title);
-                      return (
-                        <div key={i} className="relative">
-                          <span
-                            className="absolute -left-[15px] top-[6px] h-[9px] w-[9px] rounded-full"
-                            style={{
-                              background:
-                                i === latestDigest.key_points.length - 1
-                                  ? 'var(--selected-badge)'
-                                  : 'var(--ink-muted)',
-                              boxShadow: '0 0 0 3px var(--surface)',
-                            }}
-                          />
-                          {isStructured ? (
-                            <div className="space-y-1.5">
-                              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                                {kp.stage && (
-                                  <span
-                                    className="font-mono-meta text-[11px]"
-                                    style={{ color: 'var(--ink-muted)' }}
-                                  >
-                                    {kp.stage}
-                                  </span>
-                                )}
-                                <h4
-                                  className="m-0 text-[13.5px] font-semibold leading-snug"
-                                  style={{ color: 'var(--ink-primary)' }}
-                                >
-                                  {kp.title}
-                                </h4>
-                              </div>
-                              {kp.summary && (
+                return (
+                  <div className="space-y-3">
+                    {/* Global Status Card */}
+                    <div className="rounded-[16px] p-4" style={{ background: 'var(--surface)' }}>
+                      <div
+                        className="flex items-center justify-between text-[11px]"
+                        style={{ color: 'var(--ink-muted)' }}
+                      >
+                        <span>全局态势 · Memory</span>
+                        <span className="font-mono-meta">
+                          {latestDigest.covered_end_ms !== undefined && latestDigest.covered_end_ms !== null
+                            ? `已读至 ${formatRecTime(latestDigest.covered_end_ms)} · `
+                            : ''}
+                          v{latestDigest.version}
+                        </span>
+                      </div>
+                      <p
+                        className="mt-1.5 mb-0 text-[14.5px] font-semibold leading-[1.52]"
+                        style={{ color: 'var(--ink-primary)' }}
+                      >
+                        <RichInlineText
+                          text={latestDigest.current_topic}
+                          onJumpTimeMs={jumpToTimeMs}
+                        />
+                      </p>
+                    </div>
+
+                    {/* Independent Topic Blocks (A / B / C cleanly separated; revisits merged!) */}
+                    {latestDigest.key_points.length > 0 && (
+                      <div className="space-y-2.5">
+                        {latestDigest.key_points.map((kp, i) => {
+                          const isStructured = Boolean(kp.title);
+                          const hasNodes = Array.isArray(kp.nodes) && kp.nodes.length > 0;
+                          const statusMeta = kp.status ? TOPIC_STATUS_META[kp.status] : null;
+                          const num = kp.topic_index || i + 1;
+
+                          return (
+                            <div
+                              key={kp.id || i}
+                              className="space-y-2.5 rounded-[16px] p-4"
+                              style={{ background: 'var(--surface)' }}
+                            >
+                              {isStructured ? (
+                                <>
+                                  {/* Topic Header */}
+                                  <div className="flex items-start justify-between gap-2">
+                                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                                      <span
+                                        className="font-mono-meta shrink-0 rounded-[6px] px-1.5 py-0.5 text-[10.5px] font-semibold"
+                                        style={{
+                                          background: 'var(--cta-bg)',
+                                          color: 'var(--cta-ink)',
+                                        }}
+                                      >
+                                        {String(num).padStart(2, '0')}
+                                      </span>
+                                      <h4
+                                        className="m-0 text-[14px] font-semibold leading-snug"
+                                        style={{ color: 'var(--ink-primary)' }}
+                                      >
+                                        {kp.title}
+                                      </h4>
+                                      {statusMeta && (
+                                        <span
+                                          className="shrink-0 rounded-[5px] px-1.5 py-[1px] text-[10px] font-medium"
+                                          style={{
+                                            background: statusMeta.bg,
+                                            color: statusMeta.fg,
+                                          }}
+                                        >
+                                          {statusMeta.label}
+                                        </span>
+                                      )}
+                                    </div>
+
+                                    {kp.stage && (
+                                      <button
+                                        type="button"
+                                        onClick={() => jumpToTimeMs(kp.start_ms || 0)}
+                                        title="点击跳到左侧该议题起始录音位置"
+                                        className="tactile font-mono-meta shrink-0 rounded-[7px] px-2 py-0.5 text-[10.5px]"
+                                        style={{
+                                          background: 'var(--bg-canvas)',
+                                          color: 'var(--selected-ink)',
+                                        }}
+                                      >
+                                        {kp.stage}
+                                      </button>
+                                    )}
+                                  </div>
+
+                                  {/* Topic One-liner Summary */}
+                                  {kp.summary && (
+                                    <p
+                                      className="m-0 text-[12.5px] leading-[1.68]"
+                                      style={{ color: 'var(--ink-secondary)' }}
+                                    >
+                                      <RichInlineText
+                                        text={kp.summary}
+                                        onJumpTimeMs={jumpToTimeMs}
+                                      />
+                                    </p>
+                                  )}
+
+                                  {/* Hierarchical 2-level Memory Nodes with subtle semantic badges */}
+                                  {hasNodes ? (
+                                    <div
+                                      className="space-y-2 rounded-[12px] p-3"
+                                      style={{ background: 'var(--bg-canvas)' }}
+                                    >
+                                      {kp.nodes!.map((nd, ni) => {
+                                        const tagMeta =
+                                          nd.tag && nd.tag in NODE_TAG_META
+                                            ? NODE_TAG_META[nd.tag as keyof typeof NODE_TAG_META]
+                                            : null;
+                                        return (
+                                          <div key={ni} className="space-y-1">
+                                            <div
+                                              className="flex items-start gap-2 text-[13px] leading-[1.64]"
+                                              style={{ color: 'var(--ink-primary)' }}
+                                            >
+                                              {tagMeta ? (
+                                                <span
+                                                  className="mt-[3px] shrink-0 rounded-[5px] px-1.5 py-[1px] text-[10px] font-semibold"
+                                                  style={{
+                                                    background: tagMeta.bg,
+                                                    color: tagMeta.fg,
+                                                  }}
+                                                >
+                                                  {tagMeta.label}
+                                                </span>
+                                              ) : (
+                                                <span
+                                                  className="mt-[8px] h-[5px] w-[5px] shrink-0 rounded-full"
+                                                  style={{
+                                                    background: 'var(--selected-badge)',
+                                                    opacity: 0.65,
+                                                  }}
+                                                />
+                                              )}
+                                              <span className="font-medium">
+                                                <RichInlineText
+                                                  text={nd.point}
+                                                  onJumpTimeMs={jumpToTimeMs}
+                                                />
+                                              </span>
+                                            </div>
+                                            {nd.details && nd.details.length > 0 && (
+                                              <ul
+                                                className="m-0 ml-[14px] list-none space-y-1 pl-3 text-[12px] leading-[1.64]"
+                                                style={{
+                                                  borderLeft: '1.5px solid var(--divider)',
+                                                  color: 'var(--ink-secondary)',
+                                                }}
+                                              >
+                                                {nd.details.map((det, di) => (
+                                                  <li key={di}>
+                                                    <RichInlineText
+                                                      text={det}
+                                                      onJumpTimeMs={jumpToTimeMs}
+                                                    />
+                                                  </li>
+                                                ))}
+                                              </ul>
+                                            )}
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  ) : kp.points && kp.points.length > 0 ? (
+                                    <ul
+                                      className="m-0 list-none space-y-1 p-0 text-[12.5px] leading-[1.68]"
+                                      style={{ color: 'var(--ink-secondary)' }}
+                                    >
+                                      {kp.points.map((pt, pi) => (
+                                        <li key={pi} className="flex items-start gap-1.5">
+                                          <span className="mt-[2px] shrink-0 opacity-50">·</span>
+                                          <span>{pt}</span>
+                                        </li>
+                                      ))}
+                                    </ul>
+                                  ) : null}
+                                </>
+                              ) : (
                                 <p
                                   className="m-0 text-[13px] leading-[1.72]"
                                   style={{ color: 'var(--ink-body)' }}
                                 >
-                                  {kp.summary}
+                                  {kp.point}
                                 </p>
                               )}
-                              {kp.points && kp.points.length > 0 && (
-                                <ul
-                                  className="m-0 list-none space-y-1 pt-0.5 pl-0 text-[12.5px] leading-[1.68]"
-                                  style={{ color: 'var(--ink-secondary)' }}
-                                >
-                                  {kp.points.map((pt, pi) => (
-                                    <li key={pi} className="flex items-start gap-1.5">
-                                      <span className="mt-[2px] shrink-0 opacity-50">·</span>
-                                      <span>{pt}</span>
-                                    </li>
-                                  ))}
-                                </ul>
-                              )}
                             </div>
-                          ) : (
-                            <p
-                              className="m-0 text-[13px] leading-[1.72]"
-                              style={{ color: 'var(--ink-body)' }}
-                            >
-                              {kp.point}
-                            </p>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {/* Compact Consensus / Open Questions / Actions (only render non-empty sections) */}
-                {(latestDigest.consensus.length > 0 || latestDigest.open_questions.length > 0) && (
-                  <div className="grid grid-cols-1 gap-2.5 pt-1">
-                    {latestDigest.consensus.length > 0 && (
-                      <div className="rounded-[12px] p-3" style={{ background: 'var(--correct-fill)' }}>
-                        <div className="mb-1.5 text-[11.5px] font-semibold" style={{ color: 'var(--correct-ink)' }}>
-                          已达成共识
-                        </div>
-                        <ul className="m-0 list-none space-y-1.5 p-0 text-[12.5px] leading-[1.65]" style={{ color: 'var(--ink-body)' }}>
-                          {latestDigest.consensus.map((c, i) => (
-                            <li key={i}>• {c}</li>
-                          ))}
-                        </ul>
+                          );
+                        })}
                       </div>
                     )}
 
-                    {latestDigest.open_questions.length > 0 && (
-                      <div className="rounded-[12px] p-3" style={{ background: 'var(--missed-fill)' }}>
-                        <div className="mb-1.5 text-[11.5px] font-semibold" style={{ color: 'var(--missed-ink)' }}>
-                          待确认
-                        </div>
-                        <ul className="m-0 list-none space-y-1.5 p-0 text-[12.5px] leading-[1.65]" style={{ color: 'var(--ink-body)' }}>
-                          {latestDigest.open_questions.map((q, i) => (
-                            <li key={i}>• {q}</li>
-                          ))}
-                        </ul>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {latestDigest.action_items.length > 0 && (
-                  <div className="space-y-1.5">
-                    <div className="text-[11.5px] font-medium" style={{ color: 'var(--ink-muted)' }}>
-                      下一步待办
-                    </div>
-                    {latestDigest.action_items.map((a, i) => (
+                    {/* Compact Hard Anchors Block (metrics / hard constraints / decisions) */}
+                    {isTree && anchors.length > 0 && (
                       <div
-                        key={i}
-                        className="flex items-start justify-between gap-2 rounded-[12px] px-3 py-2.5 text-[12.5px] leading-[1.6]"
-                        style={{ background: 'var(--bg-canvas)' }}
+                        className="space-y-1.5 rounded-[14px] p-3.5"
+                        style={{ background: 'var(--surface)' }}
                       >
-                        <span>
-                          {a.owner && a.owner !== '待定' && (
-                            <strong className="mr-1 font-semibold">{a.owner}：</strong>
-                          )}
-                          {a.task}
-                        </span>
-                        {a.deadline && a.deadline !== '待定' && (
-                          <span className="font-mono-meta shrink-0 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                            {a.deadline}
-                          </span>
+                        <div
+                          className="text-[11px] font-semibold tracking-wide"
+                          style={{ color: 'var(--ink-muted)' }}
+                        >
+                          硬指标与关键锚点
+                        </div>
+                        <ul
+                          className="m-0 list-none space-y-1.5 p-0 text-[12.5px] leading-[1.6]"
+                          style={{ color: 'var(--ink-body)' }}
+                        >
+                          {anchors.map((a, i) => (
+                            <li key={i} className="flex items-start gap-2">
+                              <span
+                                className="mt-[7px] h-[5px] w-[5px] shrink-0 rounded-full"
+                                style={{ background: 'var(--missed-badge)' }}
+                              />
+                              <span>
+                                <RichInlineText text={a} onJumpTimeMs={jumpToTimeMs} />
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {/* Legacy compatibility for older meetings */}
+                    {!isTree && (latestDigest.consensus.length > 0 || latestDigest.open_questions.length > 0) && (
+                      <div className="grid grid-cols-1 gap-2.5 pt-1">
+                        {latestDigest.consensus.length > 0 && (
+                          <div className="rounded-[12px] p-3" style={{ background: 'var(--correct-fill)' }}>
+                            <div className="mb-1.5 text-[11.5px] font-semibold" style={{ color: 'var(--correct-ink)' }}>
+                              已达成共识
+                            </div>
+                            <ul className="m-0 list-none space-y-1.5 p-0 text-[12.5px] leading-[1.65]" style={{ color: 'var(--ink-body)' }}>
+                              {latestDigest.consensus.map((c, i) => (
+                                <li key={i}>• {c}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                        {latestDigest.open_questions.length > 0 && (
+                          <div className="rounded-[12px] p-3" style={{ background: 'var(--missed-fill)' }}>
+                            <div className="mb-1.5 text-[11.5px] font-semibold" style={{ color: 'var(--missed-ink)' }}>
+                              待确认
+                            </div>
+                            <ul className="m-0 list-none space-y-1.5 p-0 text-[12.5px] leading-[1.65]" style={{ color: 'var(--ink-body)' }}>
+                              {latestDigest.open_questions.map((q, i) => (
+                                <li key={i}>• {q}</li>
+                              ))}
+                            </ul>
+                          </div>
                         )}
                       </div>
-                    ))}
+                    )}
                   </div>
-                )}
-              </div>
+                );
+              })()
             )}
           </div>
         )}
 
-        {/* TAB 3: Review & Export */}
+        {/* TAB 3: Final Post-Meeting Report & ZIP Export */}
         {advisorTab === 'review' && (
           <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-1.5">
@@ -613,13 +971,13 @@ export const AdvisorPanel: React.FC = () => {
                 className="tactile btn-cta inline-flex h-8.5 items-center gap-1.5 rounded-[10px] px-3 text-[12.5px] font-medium"
               >
                 {reviewBusy ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
-                <span>{meeting.review_markdown ? '重新生成' : '生成总结'}</span>
+                <span>{meeting.review_markdown ? '重新生成' : '生成报告'}</span>
               </button>
 
               <button
                 disabled={archiveBusy || reviewBusy}
                 onClick={handleDownloadArchive}
-                title="一键打包：AI 综合总结报告 + 精美双语实录 + 会议信息与术语表 + 完整录音 MP3 + 原始背景文档与截图 + JSON"
+                title="一键打包：本份终极复盘报告 (01) + 双语实录 (02) + 会议信息与术语 (03) + 完整录音 MP3 (04) + 背景附件与截图 (05) + 备份 JSON (06)"
                 className="tactile inline-flex h-8.5 items-center gap-1.5 rounded-[10px] px-3 text-[12.5px] font-medium"
                 style={{
                   background: 'var(--selected-fill)',
@@ -656,7 +1014,7 @@ export const AdvisorPanel: React.FC = () => {
               >
                 <div className="flex items-center gap-2 text-[12.5px] font-medium">
                   <Loader2 size={13} className="animate-spin shrink-0" />
-                  <span>{reviewThinking ? '深度思考中…' : '正在整理复盘…'}</span>
+                  <span>{reviewThinking ? '最高强度深度思考中…' : '正在整理终极复盘报告…'}</span>
                 </div>
                 {reviewThinking && (
                   <p className="m-0 text-[11.5px] leading-relaxed opacity-75">
@@ -677,10 +1035,12 @@ export const AdvisorPanel: React.FC = () => {
               </div>
             ) : !reviewBusy ? (
               <div
-                className="rounded-[16px] p-7 text-center text-[13px]"
+                className="rounded-[16px] p-7 text-center text-[13px] leading-relaxed"
                 style={{ background: 'var(--surface)', color: 'var(--ink-muted)' }}
               >
-                点击上方按钮生成结构化复盘
+                整合全场改良原文、详细背景文档、脉络、参谋与对话，
+                <br />
+                产出最终专业会议 Report（同步写入 ZIP）
               </div>
             ) : null}
           </div>

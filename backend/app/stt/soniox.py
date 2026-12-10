@@ -181,6 +181,14 @@ class SonioxRealtimeProvider(STTProvider):
                         "enable_language_identification": True,
                         "enable_endpoint_detection": cfg.enable_endpoint_detection,
                     }
+                    if cfg.enable_realtime_translation:
+                        hints_low = {h.lower() for h in (cfg.language_hints or ["zh", "en"])}
+                        if "en" in hints_low and "zh" in hints_low:
+                            init_payload["translation"] = {
+                                "type": "two_way",
+                                "language_a": "en",
+                                "language_b": "zh",
+                            }
                     ctx_obj = _build_soniox_context(cfg)
                     if ctx_obj:
                         init_payload["context"] = ctx_obj
@@ -306,10 +314,14 @@ class SonioxRealtimeProvider(STTProvider):
                 if txt in ("<end>", "<fin>"):
                     hit_endpoint = True
                     continue
+                is_trans = tk.get("translation_status") == "translation"
                 speaker = str(tk.get("speaker") or "1")
                 lang = str(tk.get("language") or "en")
-                start_ms = int(tk.get("start_ms") or 0) + self._session_timeline_base_ms
-                end_ms = int(tk.get("end_ms") or start_ms) + self._session_timeline_base_ms
+                src_lang = str(tk.get("source_language") or "")
+                raw_start = tk.get("start_ms")
+                raw_end = tk.get("end_ms")
+                start_ms = (int(raw_start) + self._session_timeline_base_ms) if raw_start is not None else 0
+                end_ms = (int(raw_end) + self._session_timeline_base_ms) if raw_end is not None else start_ms
                 parsed_tokens.append(
                     STTToken(
                         text=txt,
@@ -320,6 +332,8 @@ class SonioxRealtimeProvider(STTProvider):
                         end_ms=end_ms,
                         confidence=float(tk.get("confidence") or 1.0),
                         is_subword=True,
+                        is_translation=is_trans,
+                        source_language=src_lang,
                     )
                 )
 

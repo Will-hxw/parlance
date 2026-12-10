@@ -214,7 +214,20 @@ class MeetingRepository:
                 role = default_role or "self"
                 color = "terracotta"
             else:
-                name = default_name or f"Speaker {raw_label}"
+                existing_names = {
+                    str(r["display_name"])
+                    for r in conn.execute(
+                        "SELECT display_name FROM speakers WHERE meeting_id = ?",
+                        (meeting_id,),
+                    ).fetchall()
+                }
+                candidate = default_name or f"Speaker {raw_label}"
+                if candidate in existing_names:
+                    n = 1
+                    while f"Speaker {n}" in existing_names:
+                        n += 1
+                    candidate = f"Speaker {n}"
+                name = candidate
                 role = default_role or ("expert" if channel == "system" else "other")
                 color = SPEAKER_COLOR_PALETTE[(idx + 1) % len(SPEAKER_COLOR_PALETTE)]
 
@@ -391,6 +404,20 @@ class MeetingRepository:
             ORDER BY seq_no ASC
             """,
             (meeting_id, max(1, seq_no - window), seq_no + window),
+        )
+        return [self._hydrate_utterance(r) for r in rows]  # type: ignore[misc]
+
+    def list_utterances_in_range(
+        self, meeting_id: str, start_ms: int, end_ms: int
+    ) -> list[dict[str, Any]]:
+        """Fetch all utterances overlapping [start_ms, end_ms] in chronological order."""
+        rows = self.db.query_all(
+            """
+            SELECT * FROM utterances
+            WHERE meeting_id = ? AND end_ms >= ? AND start_ms <= ?
+            ORDER BY seq_no ASC
+            """,
+            (meeting_id, max(0, int(start_ms)), max(0, int(end_ms))),
         )
         return [self._hydrate_utterance(r) for r in rows]  # type: ignore[misc]
 
@@ -844,6 +871,19 @@ class MeetingRepository:
                     pass
         else:
             row["last_utterance_seq"] = int(row.get("last_utterance_seq") or 0)
+        raw_payload = row.pop("payload_json", "") or ""
+        try:
+            extra = json.loads(raw_payload) if raw_payload else {}
+        except Exception:
+            extra = {}
+        if isinstance(extra, dict):
+            row["sections"] = extra.get("sections") or []
+            row["gaps_and_advice"] = extra.get("gaps_and_advice") or []
+            row["is_v2"] = bool(extra.get("is_v2", False))
+        else:
+            row["sections"] = []
+            row["gaps_and_advice"] = []
+            row["is_v2"] = False
         return row
 
     def create_advisor_card(
@@ -853,19 +893,29 @@ class MeetingRepository:
         source_utterance_ids: list[str],
         topic_tag: str,
         insight_zh: str,
-        questions: list[dict[str, str]],
+        questions: list[dict[str, Any]],
         perspective_zh: str = "",
+        sections: list[dict[str, Any]] | None = None,
+        gaps_and_advice: list[str] | None = None,
+        is_v2: bool = False,
     ) -> dict[str, Any]:
         cid = _new_id()
         now = _utc_now()
         r_start, r_end, last_seq = self._compute_utterance_range(source_utterance_ids)
+        payload_obj: dict[str, Any] = {}
+        if is_v2 or sections is not None or gaps_and_advice is not None:
+            payload_obj = {
+                "is_v2": True,
+                "sections": sections or [],
+                "gaps_and_advice": gaps_and_advice or [],
+            }
         self.db.execute(
             """
             INSERT INTO advisor_cards (
                 id, meeting_id, trigger_type, source_utterance_ids,
                 topic_tag, insight_zh, questions_json, perspective_zh,
-                range_start_ms, range_end_ms, last_utterance_seq, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                range_start_ms, range_end_ms, last_utterance_seq, payload_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 cid,
@@ -879,6 +929,7 @@ class MeetingRepository:
                 r_start,
                 r_end,
                 last_seq,
+                json.dumps(payload_obj, ensure_ascii=False) if payload_obj else "",
                 now,
             ),
         )
@@ -925,6 +976,10 @@ class MeetingRepository:
             if st and st.get("max_e") is not None:
                 covered_end_ms = int(st["max_e"])
         row["covered_end_ms"] = covered_end_ms
+        kps = row.get("key_points") or []
+        is_memory_tree = any(isinstance(kp, dict) and "nodes" in kp for kp in kps)
+        row["is_memory_tree"] = is_memory_tree
+        row["anchors"] = list(row.get("consensus") or []) if is_memory_tree else []
         return row
 
     def create_live_digest(

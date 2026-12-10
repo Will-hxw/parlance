@@ -196,11 +196,9 @@ class ActiveRecordingSession:
                     model=stt_settings.rt_model,
                     async_model=stt_settings.async_model,
                     language_hints=stt_settings.language_hints,
-                    enable_speaker_diarization=(
-                        stt_settings.enable_speaker_diarization
-                        and not (mode == "dual" and ch == "mic")
-                    ),
+                    enable_speaker_diarization=stt_settings.enable_speaker_diarization,
                     enable_endpoint_detection=stt_settings.enable_endpoint_detection,
+                    enable_realtime_translation=True,
                     topic=meeting.get("topic", ""),
                     domain=meeting.get("domain", ""),
                     context_text=ctx.stt_context_text,
@@ -376,6 +374,7 @@ class ActiveRecordingSession:
                         "channel": draft["channel"],
                         "speaker_id": speaker["id"],
                         "raw_text": draft["raw_text"],
+                        "draft_translation": draft.get("draft_translation", ""),
                         "start_ms": draft["start_ms"],
                         "language": draft["language"],
                     },
@@ -405,6 +404,7 @@ class ActiveRecordingSession:
             end_ms=item.end_ms,
             raw_asr_text=item.text,
             language=item.language,
+            draft_translation=item.draft_translation,
             status="queued",
         )
         await self.manager.broadcast(
@@ -412,29 +412,15 @@ class ActiveRecordingSession:
             {"type": "utterance_created", "utterance": utt, "speaker": speaker},
         )
         await self.manager.broadcast(
-            self.meeting_id, {"type": "utterance_draft", "channel": item.channel, "raw_text": ""}
+            self.meeting_id,
+            {"type": "utterance_draft", "channel": item.channel, "raw_text": "", "draft_translation": ""},
         )
         await self.manager.refiner.enqueue(self.meeting_id, utt["id"])
 
-        # Track triggers for auto-advisor & auto-digest
+        # Track auto-digest cadence (every 5 minutes or sufficient new utterances).
+        # Advisor is strictly user-initiated on demand (no noisy unsolicited pushes).
         self._utts_since_digest += 1
         pipe = self.manager.settings_mgr.current.pipeline
-        if speaker.get("role") == "expert" or item.channel == "system":
-            words = len(item.text.split()) + len(item.text) // 4
-            self._expert_word_acc += words
-            self._expert_utt_ids.append(utt["id"])
-            now = time.monotonic()
-            if (
-                pipe.advisor_auto_push
-                and self._expert_word_acc >= pipe.advisor_min_words
-                and (now - self._last_advisor_mono) >= pipe.advisor_cooldown_sec
-            ):
-                ids_copy = list(self._expert_utt_ids[-6:])
-                self._expert_word_acc = 0
-                self._expert_utt_ids.clear()
-                self._last_advisor_mono = now
-                self._spawn_bg(self._delayed_auto_advisor(ids_copy))
-
         now = time.monotonic()
         if (
             self._utts_since_digest >= pipe.digest_interval_utterances

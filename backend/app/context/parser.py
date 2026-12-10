@@ -200,8 +200,59 @@ async def analyze_image_with_vision(
             }
         ],
         max_tokens=1200,
+        reasoning_effort="disabled",
     )
     return resp.content.strip()
+
+
+async def summarize_uploaded_doc_silently(
+    llm_router: LLMRouter | None,
+    filename: str,
+    raw_text: str,
+) -> str:
+    """
+    Silently reorganize and faithfully transcribe an uploaded background document into
+    detailed, lossless structured notes for permanent L1 inclusion (hidden from user UI).
+    """
+    clean = (raw_text or "").strip()
+    if not clean:
+        return ""
+    if not llm_router:
+        return clean[:4000]
+    slot_name = (
+        "llm_refine"
+        if llm_router.get_slot("llm_refine").api_key.strip()
+        else ("llm_advisor" if llm_router.get_slot("llm_advisor").api_key.strip() else None)
+    )
+    if not slot_name:
+        return clean[:4000]
+
+    prompt = (
+        f"请对这份会议背景文档《{filename}》做一次**详细、忠实、无信息遗漏的 AI 整理转写**，供后续实时翻译、脉络、参谋与对话作为底层 L1 记忆使用。\n"
+        "注意：这不是简短摘要，而是去噪后的详细结构化转写！\n"
+        "【硬要求】\n"
+        "1. 清除 PDF/Word 解析产生的断行错位、页眉页脚、目录页码与排版乱码，按原文档逻辑章节整理清楚。\n"
+        "2. **完整保留每一个实质信息**：所有具体数字、实验指标、价格预算、时间节点、架构设计、公式/算法细节、表格核心数据、边界条件、假设前提与风险说明，绝不笼统概括丢细节。\n"
+        "3. 所有英文专有名词、产品名、缩写、人名、机构名必须原样保留（必要时括注中文释义）。\n"
+        "4. 直接输出干净的结构化正文（中文为主、专词保留英文），不要客套话、不要加“以下是整理结果”之类的开场白。"
+    )
+    try:
+        resp = await llm_router.complete(
+            slot_name,
+            [
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": clean[:36000]},
+            ],
+            temperature=0.1,
+            max_tokens=4096,
+            reasoning_effort="disabled",
+            retries=1,
+        )
+        organized = (resp.content or "").strip()
+        return organized if organized else clean[:4000]
+    except Exception as exc:
+        logger.warning("Silent doc organization failed for %s: %s", filename, exc)
+        return clean[:4000]
 
 
 async def ingest_uploaded_file(

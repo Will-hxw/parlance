@@ -56,6 +56,7 @@ export const ChatColumn: React.FC = () => {
   const [chatSending, setChatSending] = useState(false);
   const [streamingReply, setStreamingReply] = useState('');
   const [streamingThinking, setStreamingThinking] = useState('');
+  const [streamingStatus, setStreamingStatus] = useState('');
   const [pastedImage, setPastedImage] = useState<{
     image_path: string;
     thumb_url: string;
@@ -109,7 +110,7 @@ export const ChatColumn: React.FC = () => {
   const activeModel =
     (settings?.llm_vision?.has_api_key || settings?.llm_vision?.api_key
       ? settings?.llm_vision?.model
-      : settings?.llm_advisor?.model) || 'MiniMax-M4';
+      : settings?.llm_advisor?.model) || 'deepseek-flash';
 
   const uploadImageFile = async (file: File) => {
     if (file.size > MAX_PASTE_IMAGE_BYTES) {
@@ -170,6 +171,7 @@ export const ChatColumn: React.FC = () => {
     setChatSending(true);
     setStreamingReply('');
     setStreamingThinking('');
+    setStreamingStatus('');
     isAtBottomRef.current = true;
 
     const prevInput = chatInput;
@@ -195,15 +197,19 @@ export const ChatColumn: React.FC = () => {
           if (evt.type === 'user_message' && evt.message) {
             userMsgAccepted = true;
             appendChatMessage(evt.message as never);
+          } else if (evt.type === 'status') {
+            setStreamingStatus(String(evt.text || ''));
           } else if (evt.type === 'thinking') {
             thinkAcc += String(evt.text || '');
             setStreamingThinking(thinkAcc);
           } else if (evt.type === 'delta') {
+            setStreamingStatus('');
             acc += String(evt.text || '');
             setStreamingReply(acc);
           } else if (evt.type === 'done' && evt.message) {
             setStreamingReply('');
             setStreamingThinking('');
+            setStreamingStatus('');
             appendChatMessage(evt.message as never);
           } else if (evt.type === 'error') {
             pushToast('error', String(evt.message || '回复失败'));
@@ -227,6 +233,7 @@ export const ChatColumn: React.FC = () => {
       setChatSending(false);
       setStreamingReply('');
       setStreamingThinking('');
+      setStreamingStatus('');
     }
   };
 
@@ -353,7 +360,7 @@ export const ChatColumn: React.FC = () => {
                         style={{ color: 'var(--selected-ink)' }}
                       >
                         <Loader2 size={13} className="animate-spin shrink-0" />
-                        <span>思考中…</span>
+                        <span>{streamingStatus || '深度思考中…'}</span>
                       </div>
                       {streamingThinking && (
                         <p

@@ -1,5 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Check,
+  ClipboardPaste,
+  Copy,
   FileText,
   Image as ImageIcon,
   Loader2,
@@ -67,6 +70,10 @@ export const ContextDrawer: React.FC = () => {
   const [newNote, setNewNote] = useState('');
   const [batchMode, setBatchMode] = useState(false);
   const [batchLines, setBatchLines] = useState('');
+  const [copiedJson, setCopiedJson] = useState(false);
+  const [showPasteJson, setShowPasteJson] = useState(false);
+  const [pasteJsonText, setPasteJsonText] = useState('');
+  const [importingJson, setImportingJson] = useState(false);
 
   const fileRef = useRef<HTMLInputElement>(null);
   const syncedMeetingRef = useRef<string | null>(null);
@@ -91,6 +98,153 @@ export const ContextDrawer: React.FC = () => {
   }, [toggleContextDrawer]);
 
   if (!meeting) return null;
+
+  const handleCopyJson = async () => {
+    const payload = {
+      title: meeting.title || '',
+      topic,
+      domain,
+      goal,
+      user_stance: userStance,
+      background_summary: bgSummary,
+      glossary: glossary.map((g) => ({
+        source_term: g.source_term,
+        target_term: g.target_term || '',
+        note: g.note || '',
+      })),
+    };
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
+      setCopiedJson(true);
+      pushToast('info', '已复制会议资料与术语 JSON');
+      window.setTimeout(() => setCopiedJson(false), 1600);
+    } catch {
+      pushToast('error', '复制失败，请检查剪贴板权限');
+    }
+  };
+
+  const applyParsedJsonObject = async (rawText: string): Promise<boolean> => {
+    const cleaned = rawText
+      .trim()
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+    let obj: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(cleaned);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return false;
+      }
+      obj = parsed as Record<string, unknown>;
+    } catch {
+      return false;
+    }
+
+    const pickStr = (...keys: string[]): string | undefined => {
+      for (const k of keys) {
+        const v = obj[k];
+        if (typeof v === 'string') return v;
+      }
+      return undefined;
+    };
+
+    const nextTitle = pickStr('title', '会议标题', '标题');
+    const nextTopic = pickStr('topic', '会议主题', '主题');
+    const nextDomain = pickStr('domain', '专业领域', '领域');
+    const nextGoal = pickStr('goal', '会议目标', '目标');
+    const nextStance = pickStr('user_stance', 'stance', '我方立场', '我方立场与参会人', '立场');
+    const nextBg = pickStr('background_summary', 'background', 'summary', '背景摘要', '背景');
+
+    const rawGlossary = obj.glossary ?? obj.terms ?? obj['术语表'] ?? obj['术语'];
+    const parsedGlossary: { source_term: string; target_term: string; note: string }[] = [];
+    if (Array.isArray(rawGlossary)) {
+      for (const item of rawGlossary) {
+        if (typeof item === 'string' && item.trim()) {
+          parsedGlossary.push({ source_term: item.trim(), target_term: '', note: '' });
+        } else if (item && typeof item === 'object') {
+          const rec = item as Record<string, unknown>;
+          const src = String(rec.source_term ?? rec.term ?? rec.source ?? rec['原词'] ?? '').trim();
+          if (src) {
+            parsedGlossary.push({
+              source_term: src,
+              target_term: String(rec.target_term ?? rec.target ?? rec.translation ?? rec['译法'] ?? '').trim(),
+              note: String(rec.note ?? rec['备注'] ?? '').trim(),
+            });
+          }
+        }
+      }
+    }
+
+    const patch: Record<string, string> = {};
+    if (nextTitle !== undefined && nextTitle.trim()) patch.title = nextTitle.trim();
+    if (nextTopic !== undefined) {
+      setTopic(nextTopic);
+      patch.topic = nextTopic;
+    }
+    if (nextDomain !== undefined) {
+      setDomain(nextDomain);
+      patch.domain = nextDomain;
+    }
+    if (nextGoal !== undefined) {
+      setGoal(nextGoal);
+      patch.goal = nextGoal;
+    }
+    if (nextStance !== undefined) {
+      setUserStance(nextStance);
+      patch.user_stance = nextStance;
+    }
+    if (nextBg !== undefined) {
+      setBgSummary(nextBg);
+      patch.background_summary = nextBg;
+    }
+
+    if (Object.keys(patch).length === 0 && parsedGlossary.length === 0) {
+      return false;
+    }
+
+    setImportingJson(true);
+    try {
+      if (Object.keys(patch).length > 0) {
+        const res = await api.updateMeeting(meeting.id, patch);
+        setMeeting(res.meeting);
+      }
+      if (parsedGlossary.length > 0) {
+        const lines = parsedGlossary
+          .map((g) => [g.source_term, g.target_term, g.note].filter(Boolean).join(' | '))
+          .join('\n');
+        const gRes = await api.batchAddGlossary(meeting.id, lines);
+        setGlossary(gRes.glossary);
+      }
+      setShowPasteJson(false);
+      setPasteJsonText('');
+      pushToast(
+        'info',
+        `已识别并导入 JSON（${Object.keys(patch).length} 项信息${parsedGlossary.length > 0 ? `，${parsedGlossary.length} 条术语` : ''}）`
+      );
+      return true;
+    } catch (err) {
+      pushToast('error', `导入失败：${(err as Error).message}`);
+      return true;
+    } finally {
+      setImportingJson(false);
+    }
+  };
+
+  const handlePasteJsonButton = async () => {
+    if (importingJson) return;
+    if (navigator.clipboard?.readText) {
+      try {
+        const clip = await navigator.clipboard.readText();
+        if (clip.trim()) {
+          const ok = await applyParsedJsonObject(clip);
+          if (ok) return;
+        }
+      } catch {
+        // Fallback to manual paste area below
+      }
+    }
+    setShowPasteJson((v) => !v);
+  };
 
   const handleSaveMeta = async () => {
     if (savingMeta) return;
@@ -244,19 +398,97 @@ export const ContextDrawer: React.FC = () => {
         style={{ background: 'var(--bg-canvas)' }}
       >
         <div
-          className="flex items-center justify-between px-6 py-4"
+          className="flex items-center justify-between gap-2 px-6 py-4"
           style={{ borderBottom: '1px solid var(--divider)' }}
         >
-          <h2 className="text-[16px] font-semibold">背景资料</h2>
-          <button
-            onClick={() => toggleContextDrawer(false)}
-            className="tactile btn-surface icon-btn"
-          >
-            <X size={16} />
-          </button>
+          <h2 className="shrink-0 text-[16px] font-semibold">背景资料</h2>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handleCopyJson}
+              title="将当前会议信息与术语表复制为 JSON，方便复用"
+              className="tactile btn-surface inline-flex h-8 shrink-0 items-center gap-1 rounded-[10px] px-2.5 text-[12px] font-medium"
+            >
+              {copiedJson ? (
+                <Check size={12} style={{ color: 'var(--correct-badge)' }} />
+              ) : (
+                <Copy size={12} />
+              )}
+              <span>{copiedJson ? '已复制' : '复制 JSON'}</span>
+            </button>
+            <button
+              type="button"
+              disabled={importingJson}
+              onClick={handlePasteJsonButton}
+              title="从剪贴板识别 JSON 并一键填入保存会议信息与术语表"
+              className="tactile inline-flex h-8 shrink-0 items-center gap-1 rounded-[10px] px-2.5 text-[12px] font-medium"
+              style={{ background: 'var(--selected-fill)', color: 'var(--selected-ink)' }}
+            >
+              {importingJson ? (
+                <Loader2 size={12} className="animate-spin" />
+              ) : (
+                <ClipboardPaste size={12} />
+              )}
+              <span>粘贴 JSON</span>
+            </button>
+            <button
+              onClick={() => toggleContextDrawer(false)}
+              className="tactile btn-surface icon-btn ml-0.5"
+            >
+              <X size={16} />
+            </button>
+          </div>
         </div>
 
         <div className="no-scrollbar flex-1 space-y-6 overflow-y-auto p-6">
+          {showPasteJson && (
+            <div
+              className="space-y-2.5 rounded-[14px] p-3.5"
+              style={{ background: 'var(--surface)' }}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-[12px] font-semibold" style={{ color: 'var(--ink-primary)' }}>
+                  粘贴会议资料 JSON
+                </span>
+                <button
+                  onClick={() => setShowPasteJson(false)}
+                  className="bg-transparent p-0.5"
+                  style={{ color: 'var(--ink-muted)' }}
+                >
+                  <X size={13} />
+                </button>
+              </div>
+              <textarea
+                rows={4}
+                autoFocus
+                value={pasteJsonText}
+                onChange={(e) => setPasteJsonText(e.target.value)}
+                placeholder={'粘贴 JSON（支持 topic / domain / goal / user_stance / background_summary / glossary）'}
+                className="input-flat font-mono-meta p-2.5 text-[12px] leading-relaxed"
+                style={{ background: 'var(--bg-canvas)' }}
+              />
+              <div className="flex justify-end gap-1.5">
+                <button
+                  onClick={() => setShowPasteJson(false)}
+                  className="tactile btn-surface h-8 rounded-[9px] px-3 text-[12px]"
+                >
+                  取消
+                </button>
+                <button
+                  disabled={importingJson || !pasteJsonText.trim()}
+                  onClick={async () => {
+                    const ok = await applyParsedJsonObject(pasteJsonText);
+                    if (!ok) {
+                      pushToast('warning', '未识别到有效的会议资料 JSON，请检查格式');
+                    }
+                  }}
+                  className="tactile btn-cta h-8 rounded-[9px] px-3 text-[12px] font-medium"
+                >
+                  识别并填入
+                </button>
+              </div>
+            </div>
+          )}
           {/* 1. Meta */}
           <section className="space-y-2.5">
             <div className="flex items-center justify-between">
@@ -386,9 +618,17 @@ export const ContextDrawer: React.FC = () => {
                         )}
                         <div className="min-w-0">
                           <p className="truncate text-[13px] font-medium">{d.filename}</p>
-                          <p className="mt-0.5 line-clamp-2 text-[11.5px]" style={{ color: 'var(--ink-muted)' }}>
-                            {d.ai_summary || d.raw_text || '已解析'}
-                          </p>
+                          <div className="mt-1 flex items-center gap-1.5 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                            <span className="uppercase">{d.doc_type}</span>
+                            <span>·</span>
+                            <span>{Math.max(1, Math.round((d.file_size_bytes || 0) / 1024))} KB</span>
+                            <span
+                              className="rounded-[5px] px-1.5 py-[1px] text-[10px] font-medium"
+                              style={{ background: 'var(--correct-fill)', color: 'var(--correct-ink)' }}
+                            >
+                              已整理入背景
+                            </span>
+                          </div>
                         </div>
                       </div>
                       <button

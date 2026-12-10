@@ -226,6 +226,11 @@ export const TimelinePanel: React.FC = () => {
     }
   }, [highlightedUtteranceId, filteredUtterances, searchText, filterSpeakerId, starredOnly, virtualizer]);
 
+  const draftSignature = useMemo(
+    () => draftList.map((d) => `${d.channel}:${d.raw_text.length}:${(d.draft_translation || '').length}`).join('|'),
+    [draftList]
+  );
+
   useEffect(() => {
     const curCount = filteredUtterances.length;
     const added = Math.max(0, curCount - prevCountRef.current);
@@ -241,7 +246,7 @@ export const TimelinePanel: React.FC = () => {
     } else if (!autoFollow && added > 0) {
       setUnreadCount((c) => c + added);
     }
-  }, [filteredUtterances.length, draftList.length, autoFollow]);
+  }, [filteredUtterances.length, draftList.length, draftSignature, autoFollow]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -589,10 +594,25 @@ export const TimelinePanel: React.FC = () => {
                     className={`mt-1.5 ${justRefinedIds[u.id] ? 'refine-upgrade' : ''}`}
                   >
                     {u.status === 'refining' || u.status === 'queued' ? (
-                      <div className="flex items-center gap-1.5 text-[12.5px]" style={{ color: 'var(--ink-muted)' }}>
-                        <Loader2 size={12} className="animate-spin" />
-                        <span>翻译中...</span>
-                      </div>
+                      u.draft_translation ? (
+                        <div className="space-y-1">
+                          <p
+                            className="text-[15px] leading-[1.68] font-medium opacity-85"
+                            style={{ color: 'var(--ink-primary)' }}
+                          >
+                            {u.draft_translation}
+                          </p>
+                          <div className="flex items-center gap-1 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                            <Loader2 size={10} className="animate-spin" />
+                            <span>顺句精译中…</span>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-1.5 text-[12.5px]" style={{ color: 'var(--ink-muted)' }}>
+                          <Loader2 size={12} className="animate-spin" />
+                          <span>翻译中...</span>
+                        </div>
+                      )
                     ) : u.status === 'relistening' ? (
                       <div className="flex items-center gap-1.5 text-[12.5px]" style={{ color: 'var(--correct-ink)' }}>
                         <Loader2 size={12} className="animate-spin" />
@@ -853,6 +873,12 @@ export const TimelinePanel: React.FC = () => {
 
             {draftList.map((d) => {
               const sp = d.speaker_id ? speakerMap[d.speaker_id] : undefined;
+              const fallbackName =
+                d.channel === 'mic'
+                  ? meeting?.audio_mode === 'dual'
+                    ? '我'
+                    : '发言中'
+                  : '远端';
               return (
                 <div
                   key={`draft-${d.channel}`}
@@ -861,11 +887,19 @@ export const TimelinePanel: React.FC = () => {
                 >
                   <div className="mb-1 flex items-center gap-2 text-[11px]" style={{ color: 'var(--selected-ink)' }}>
                     <span className="recording-dot h-1.5 w-1.5 rounded-full" style={{ background: 'var(--selected-badge)' }} />
-                    <span>{sp ? sp.display_name : d.channel === 'mic' ? '我' : '远端'}</span>
+                    <span>{sp ? sp.display_name : fallbackName}</span>
                   </div>
-                  <p className="text-[13.5px] leading-relaxed" style={{ color: 'var(--ink-body)' }}>
+                  <p className="break-words text-[13.5px] leading-[1.6]" style={{ color: 'var(--ink-secondary)' }}>
                     {d.raw_text}
                   </p>
+                  {d.draft_translation && (
+                    <p
+                      className="mt-1.5 break-words text-[14.5px] font-medium leading-[1.65]"
+                      style={{ color: 'var(--ink-primary)' }}
+                    >
+                      {d.draft_translation}
+                    </p>
+                  )}
                 </div>
               );
             })}

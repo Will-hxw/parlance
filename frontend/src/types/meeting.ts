@@ -85,8 +85,19 @@ export interface GlossaryTerm {
   enabled: boolean;
 }
 
+export interface AdvisorTopicSection {
+  title: string;
+  time_range?: string;
+  start_ms?: number;
+  tldr: string;
+  logic_points?: string[];
+  subtext_and_risks?: string[];
+}
+
 export interface AdvisorQuestion {
+  kind?: 'unclear' | 'risk' | 'contradiction' | 'followup';
   angle_zh: string;
+  ask_zh?: string;
   speakable_en: string;
 }
 
@@ -100,15 +111,29 @@ export interface AdvisorCard {
   last_utterance_seq?: number;
   topic_tag: string;
   insight_zh: string;
+  sections?: AdvisorTopicSection[];
+  gaps_and_advice?: string[];
+  is_v2?: boolean;
   questions: AdvisorQuestion[];
   perspective_zh: string;
   created_at: string;
 }
 
+export interface DigestNode {
+  point: string;
+  details?: string[];
+  tag?: '' | 'core' | 'decision' | 'risk' | 'tension' | 'metric';
+}
+
 export interface DigestStagePoint {
+  id?: string;
+  topic_index?: number;
+  status?: 'active' | 'concluded' | 'revisited';
   stage?: string;
+  start_ms?: number;
   title?: string;
   summary?: string;
+  nodes?: DigestNode[];
   points?: string[];
   // Legacy fallback fields
   speaker?: string;
@@ -123,6 +148,8 @@ export interface LiveDigest {
   covered_end_ms?: number | null;
   current_topic: string;
   key_points: DigestStagePoint[];
+  is_memory_tree?: boolean;
+  anchors?: string[];
   consensus: string[];
   open_questions: string[];
   action_items: { owner: string; task: string; deadline: string }[];
@@ -230,6 +257,7 @@ export interface DraftUtterance {
   channel: 'mic' | 'system';
   speaker_id?: string;
   raw_text: string;
+  draft_translation?: string;
   start_ms?: number;
   language?: string;
 }

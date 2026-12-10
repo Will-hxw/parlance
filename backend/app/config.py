@@ -55,7 +55,7 @@ LLM_PROVIDER_PRESETS: list[dict[str, Any]] = [
         "models": ["deepseek-flash", "deepseek-v4-pro"],
         "supports_vision": True,
         "supports_audio": False,
-        "note": "deepseek-flash 极速纠偏意译（high思考 + 磁盘缓存）",
+        "note": "deepseek-flash 全能主力（国内直连 + 原生读图 + 按场景分档思考 + 超高磁盘缓存）",
     },
     {
         "id": "minimax",
@@ -224,17 +224,17 @@ class STTConfig(BaseModel):
 
 
 class PipelineConfig(BaseModel):
-    coalesce_sentence_pause_sec: float = 1.5
-    coalesce_incomplete_pause_sec: float = 2.6
-    coalesce_max_words: int = 160
-    coalesce_max_chars: int = 300
-    coalesce_max_duration_sec: float = 24.0
+    coalesce_sentence_pause_sec: float = 1.1
+    coalesce_incomplete_pause_sec: float = 2.0
+    coalesce_max_words: int = 120
+    coalesce_max_chars: int = 240
+    coalesce_max_duration_sec: float = 15.0
     refine_concurrency: int = 6
     refine_thinking: bool = False
-    advisor_auto_push: bool = True
+    advisor_auto_push: bool = False
     advisor_min_words: int = 100
     advisor_cooldown_sec: int = 60
-    digest_interval_utterances: int = 18
+    digest_interval_utterances: int = 22
     digest_interval_sec: int = 300
     vad_silence_hold_sec: float = 6.0
     vad_energy_threshold: float = 0.005
@@ -260,30 +260,30 @@ class AppSettings(BaseModel):
             base_url="https://api.deepseek.com",
             model="deepseek-flash",
             temperature=0.2,
-            timeout_sec=60.0,
+            timeout_sec=45.0,
             max_tokens=4096,
         )
     )
     llm_advisor: LLMSlotConfig = Field(
         default_factory=lambda: LLMSlotConfig(
-            provider="minimax",
+            provider="deepseek",
             protocol="openai",
-            base_url="https://api.minimaxi.com/v1",
-            model="MiniMax-M4",
-            temperature=0.35,
-            timeout_sec=120.0,
-            max_tokens=6144,
+            base_url="https://api.deepseek.com",
+            model="deepseek-flash",
+            temperature=0.3,
+            timeout_sec=180.0,
+            max_tokens=12288,
         )
     )
     llm_vision: LLMSlotConfig = Field(
         default_factory=lambda: LLMSlotConfig(
-            provider="minimax",
+            provider="deepseek",
             protocol="openai",
-            base_url="https://api.minimaxi.com/v1",
-            model="MiniMax-M4",
+            base_url="https://api.deepseek.com",
+            model="deepseek-flash",
             temperature=0.25,
-            timeout_sec=90.0,
-            max_tokens=6144,
+            timeout_sec=150.0,
+            max_tokens=12288,
         )
     )
     llm_audio: LLMSlotConfig = Field(

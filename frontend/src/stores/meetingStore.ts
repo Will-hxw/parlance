@@ -297,6 +297,7 @@ export const useMeetingStore = create<MeetingStoreState>((set, get) => ({
       case 'utterance_draft': {
         const ch = String(evt.channel || 'system');
         const text = String(evt.raw_text || '');
+        const draftTrans = String(evt.draft_translation || '');
         set((s) => {
           const next = { ...s.drafts };
           if (!text) {
@@ -306,6 +307,7 @@ export const useMeetingStore = create<MeetingStoreState>((set, get) => ({
               channel: ch as 'mic' | 'system',
               speaker_id: evt.speaker_id as string | undefined,
               raw_text: text,
+              draft_translation: draftTrans,
               start_ms: Number(evt.start_ms || 0),
               language: String(evt.language || 'en'),
             };

@@ -17,6 +17,7 @@ class STTSessionConfig:
     language_hints: list[str] = field(default_factory=lambda: ["zh", "en"])
     enable_speaker_diarization: bool = True
     enable_endpoint_detection: bool = True
+    enable_realtime_translation: bool = True
     topic: str = ""
     domain: str = ""
     context_text: str = ""
@@ -36,6 +37,8 @@ class STTToken:
     end_ms: int = 0
     confidence: float = 1.0
     is_subword: bool = False
+    is_translation: bool = False
+    source_language: str = ""
 
 
 @dataclass

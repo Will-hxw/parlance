@@ -11,9 +11,9 @@ type DraftSlotConfig = LLMSlotConfig & { clone_key_from?: SlotKey };
 type DraftSettings = Omit<AppSettings, SlotKey> & Record<SlotKey, DraftSlotConfig>;
 
 const SLOT_META: { key: SlotKey; title: string; hint: string }[] = [
-  { key: 'llm_refine', title: '1. 纠偏意译', hint: '左列时间线 · 推荐 deepseek-flash' },
-  { key: 'llm_advisor', title: '2. 参谋复盘', hint: '中列参谋脉络复盘 · 推荐 MiniMax-M4' },
-  { key: 'llm_vision', title: '3. 对话与看图', hint: '右列对话与贴图 · 推荐 MiniMax-M4' },
+  { key: 'llm_refine', title: '1. 纠偏意译', hint: '左列实时顺句意译 · 推荐 deepseek-flash' },
+  { key: 'llm_advisor', title: '2. 参谋复盘', hint: '中列参谋/脉络/复盘 · 推荐 deepseek-flash' },
+  { key: 'llm_vision', title: '3. 对话与看图', hint: '右列全知对话与贴图 · 推荐 deepseek-flash' },
   { key: 'llm_audio', title: '4. 原声重听', hint: '单句 WAV 复核 · 推荐 qwen3.5-omni-plus' },
 ];
 
@@ -104,6 +104,7 @@ export const SettingsModal: React.FC = () => {
         protocol: src.protocol,
         base_url: src.base_url,
         api_key: src.api_key,
+        model: src.model,
         ...(isMasked ? { clone_key_from: 'llm_refine' as const } : {}),
       },
       llm_vision: {
@@ -158,9 +159,9 @@ export const SettingsModal: React.FC = () => {
         ...draft,
         pipeline: {
           ...draft.pipeline,
-          coalesce_sentence_pause_sec: clamp(draft.pipeline.coalesce_sentence_pause_sec, 0.6, 5, 1.5),
-          coalesce_incomplete_pause_sec: clamp(draft.pipeline.coalesce_incomplete_pause_sec, 1.0, 6, 2.6),
-          advisor_cooldown_sec: clamp(Math.round(draft.pipeline.advisor_cooldown_sec), 20, 300, 60),
+          coalesce_sentence_pause_sec: clamp(draft.pipeline.coalesce_sentence_pause_sec, 0.6, 5, 1.1),
+          coalesce_incomplete_pause_sec: clamp(draft.pipeline.coalesce_incomplete_pause_sec, 1.0, 6, 2.0),
+          digest_interval_sec: clamp(Math.round(draft.pipeline.digest_interval_sec), 60, 1200, 300),
         },
       };
       const res = await api.saveSettings(sanitized);
@@ -507,18 +508,19 @@ export const SettingsModal: React.FC = () => {
               </div>
 
               <div>
-                <label className="mb-1.5 block text-[12.5px] font-medium">参谋推送间隔（秒）</label>
+                <label className="mb-1.5 block text-[12.5px] font-medium">脉络自动刷新间隔（秒）</label>
                 <input
                   type="number"
-                  min="20"
-                  max="300"
-                  value={draft.pipeline.advisor_cooldown_sec}
+                  min="60"
+                  max="1200"
+                  step="30"
+                  value={draft.pipeline.digest_interval_sec}
                   onChange={(e) =>
                     setDraft({
                       ...draft,
                       pipeline: {
                         ...draft.pipeline,
-                        advisor_cooldown_sec: Number(e.target.value),
+                        digest_interval_sec: Number(e.target.value),
                       },
                     })
                   }

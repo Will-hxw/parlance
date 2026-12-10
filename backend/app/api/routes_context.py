@@ -17,6 +17,7 @@ from app.context.parser import (
     chunk_text_with_overlap,
     ingest_uploaded_file,
     save_and_resize_image,
+    summarize_uploaded_doc_silently,
 )
 from app.deps import get_container
 from app.pipeline.prompts import ExtractContextSchema, build_extract_context_messages
@@ -67,6 +68,9 @@ async def api_upload_doc(meeting_id: str, file: UploadFile = File(...)):
             raw_bytes=raw,
             llm_router=c.session_mgr.llm_router,
         )
+        silent_summary = await summarize_uploaded_doc_silently(
+            c.session_mgr.llm_router, filename, parsed.raw_text
+        )
         doc = c.repo.create_context_doc(
             meeting_id=meeting_id,
             filename=filename,
@@ -75,7 +79,7 @@ async def api_upload_doc(meeting_id: str, file: UploadFile = File(...)):
             thumb_path=parsed.thumb_path,
             file_size_bytes=parsed.file_size_bytes,
             raw_text=parsed.raw_text,
-            ai_summary=parsed.raw_text[:400],
+            ai_summary=silent_summary,
             parse_status="ready",
         )
         c.repo.replace_doc_chunks(meeting_id, doc["id"], parsed.chunks)
@@ -192,7 +196,7 @@ async def api_extract_context(meeting_id: str):
     )
     try:
         parsed, resp = await c.session_mgr.llm_router.complete_structured(
-            "llm_advisor", messages, ExtractContextSchema
+            "llm_advisor", messages, ExtractContextSchema, reasoning_effort="disabled"
         )
         c.repo.add_meeting_cost(meeting_id, resp.usage.estimated_cost_usd)
         return parsed.model_dump()
