@@ -1,0 +1,388 @@
+import type {
+  AdvisorCard,
+  AppSettings,
+  AudioDeviceList,
+  AudioMode,
+  ContextDoc,
+  DebugLogEntry,
+  GlossaryTerm,
+  LiveDigest,
+  Meeting,
+  MeetingSnapshot,
+  Speaker,
+  SpeakerRole,
+  Utterance,
+} from '../types/meeting';
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try {
+      const body = await res.json();
+      detail = body.detail || body.message || detail;
+    } catch {
+      detail = (await res.text()) || detail;
+    }
+    throw new Error(detail);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  // Audio
+  listAudioDevices: () => request<AudioDeviceList>('/api/audio/devices'),
+
+  // Meetings
+  listMeetings: () => request<{ meetings: Meeting[] }>('/api/meetings'),
+  createMeeting: (body: Partial<Meeting> = {}) =>
+    request<{ meeting: Meeting }>('/api/meetings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  getSnapshot: (id: string) => request<MeetingSnapshot>(`/api/meetings/${id}`),
+  updateMeeting: (id: string, body: Partial<Meeting>) =>
+    request<{ meeting: Meeting }>(`/api/meetings/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  deleteMeeting: (id: string) =>
+    request<{ ok: boolean }>(`/api/meetings/${id}`, { method: 'DELETE' }),
+
+  // Recording controls
+  startRecording: (
+    id: string,
+    payload: {
+      mode: AudioMode;
+      mic_device_index: number | null;
+      system_device_index: number | null;
+      echo_guard_enabled: boolean;
+    }
+  ) =>
+    request<{ ok: boolean; meeting: Meeting; active_devices: Record<string, string> }>(
+      `/api/meetings/${id}/recording/start`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    ),
+  pauseRecording: (id: string) =>
+    request<{ ok: boolean; meeting: Meeting }>(`/api/meetings/${id}/recording/pause`, {
+      method: 'POST',
+    }),
+  resumeRecording: (id: string) =>
+    request<{ ok: boolean; meeting: Meeting }>(`/api/meetings/${id}/recording/resume`, {
+      method: 'POST',
+    }),
+  stopRecording: (id: string) =>
+    request<{ ok: boolean; meeting: Meeting }>(`/api/meetings/${id}/recording/stop`, {
+      method: 'POST',
+    }),
+  toggleEchoGuard: (id: string, enabled: boolean) =>
+    request<{ ok: boolean; echo_guard_enabled: boolean }>(
+      `/api/meetings/${id}/recording/echo-guard`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      }
+    ),
+
+  // Speakers & Utterances
+  updateSpeaker: (
+    speakerId: string,
+    payload: { display_name?: string; role?: SpeakerRole; color_token?: string }
+  ) =>
+    request<{ speaker: Speaker }>(`/api/speakers/${speakerId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  updateUtterance: (
+    utteranceId: string,
+    payload: {
+      speaker_id?: string;
+      corrected_text?: string;
+      semantic_translation?: string;
+      is_starred?: boolean;
+    }
+  ) =>
+    request<{ utterance: Utterance }>(`/api/utterances/${utteranceId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  retryRefine: (utteranceId: string) =>
+    request<{ utterance: Utterance }>(`/api/utterances/${utteranceId}/retry-refine`, {
+      method: 'POST',
+    }),
+  relistenUtterance: (utteranceId: string) =>
+    request<{ utterance: Utterance }>(`/api/utterances/${utteranceId}/relisten`, {
+      method: 'POST',
+    }),
+
+  // Rehearsal & Audio Import
+  startRehearsal: (id: string) =>
+    request<{ started: boolean; snapshot: MeetingSnapshot }>(
+      `/api/meetings/${id}/rehearsal/start`,
+      { method: 'POST' }
+    ),
+  importAudioFile: (id: string, file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return request<{ ok: boolean; imported_utterances: number; duration_sec: number }>(
+      `/api/meetings/${id}/import-audio`,
+      { method: 'POST', body: fd }
+    );
+  },
+
+  // Context Hub
+  uploadDoc: (id: string, file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return request<{ doc: ContextDoc; chunks_indexed: number }>(
+      `/api/meetings/${id}/docs/upload`,
+      { method: 'POST', body: fd }
+    );
+  },
+  pasteImage: (
+    id: string,
+    payload: { data_uri: string; filename?: string; add_to_context?: boolean }
+  ) =>
+    request<{ image_path: string; image_url: string; thumb_url: string; doc: ContextDoc | null }>(
+      `/api/meetings/${id}/docs/paste-image`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    ),
+  deleteDoc: (docId: string) =>
+    request<{ ok: boolean }>(`/api/docs/${docId}`, { method: 'DELETE' }),
+  extractContext: (id: string) =>
+    request<{
+      background_summary: string;
+      domain: string;
+      glossary: { source_term: string; target_term: string; note: string }[];
+    }>(`/api/meetings/${id}/context/extract`, { method: 'POST' }),
+  applyExtractedContext: (
+    id: string,
+    payload: {
+      background_summary: string;
+      domain: string;
+      glossary: { source_term: string; target_term: string; note: string }[];
+    }
+  ) =>
+    request<{ meeting: Meeting; glossary: GlossaryTerm[] }>(
+      `/api/meetings/${id}/context/apply-extracted`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  // Glossary
+  addGlossary: (id: string, payload: { source_term: string; target_term: string; note: string }) =>
+    request<{ term: GlossaryTerm }>(`/api/meetings/${id}/glossary`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  batchAddGlossary: (id: string, raw_lines: string) =>
+    request<{ added_count: number; glossary: GlossaryTerm[] }>(
+      `/api/meetings/${id}/glossary/batch`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ raw_lines }),
+      }
+    ),
+  updateGlossary: (termId: string, payload: Partial<GlossaryTerm>) =>
+    request<{ term: GlossaryTerm }>(`/api/glossary/${termId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  deleteGlossary: (termId: string) =>
+    request<{ ok: boolean }>(`/api/glossary/${termId}`, { method: 'DELETE' }),
+
+  // Advisor, Digest, Review, Export
+  triggerAdvisor: (
+    id: string,
+    payload: { trigger_type?: string; utterance_ids?: string[]; action_hint?: string } = {}
+  ) =>
+    request<{ card: AdvisorCard }>(`/api/meetings/${id}/advisor/trigger`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  refreshDigest: (id: string) =>
+    request<{ digest: LiveDigest }>(`/api/meetings/${id}/digest/refresh`, {
+      method: 'POST',
+    }),
+  generateReview: (id: string) =>
+    request<{ review_markdown: string }>(`/api/meetings/${id}/review/generate`, {
+      method: 'POST',
+    }),
+
+  // Streaming copilot chat over SSE
+  async streamChat(
+    meetingId: string,
+    payload: { content: string; image_path?: string; quoted_utterance_id?: string },
+    onEvent: (evt: { type: string; [key: string]: unknown }) => void
+  ): Promise<void> {
+    const res = await fetch(`/api/meetings/${meetingId}/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok || !res.body) {
+      throw new Error(`发送失败 (HTTP ${res.status})`);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split('\n\n');
+      buffer = parts.pop() || '';
+      for (const block of parts) {
+        const line = block.trim();
+        if (!line.startsWith('data:')) continue;
+        try {
+          onEvent(JSON.parse(line.slice(5).trim()));
+        } catch {
+          // ignore partial parse
+        }
+      }
+    }
+  },
+
+  // Settings & diagnostics
+  getSettings: () =>
+    request<{
+      settings: AppSettings;
+      llm_presets: Record<string, unknown>[];
+      stt_presets: Record<string, unknown>[];
+    }>('/api/settings'),
+  saveSettings: (payload: Partial<AppSettings>) =>
+    request<{ ok: boolean; settings: AppSettings }>('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  testLLM: (slot_name: string, override?: Record<string, unknown>) =>
+    request<{ ok: boolean; latency_ms?: number; message: string }>('/api/settings/test-llm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ slot_name, override }),
+    }),
+  testSTT: (override?: Record<string, unknown>) =>
+    request<{ ok: boolean; latency_ms?: number; message: string }>('/api/settings/test-stt', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ override }),
+    }),
+  getDebugLogs: (limit = 200) =>
+    request<{ logs: DebugLogEntry[] }>(`/api/debug/logs?limit=${limit}`),
+  clearDebugLogs: () => request<{ ok: boolean }>('/api/debug/logs/clear', { method: 'POST' }),
+};
+
+export class MeetingWebSocketClient {
+  private ws: WebSocket | null = null;
+  private meetingId = '';
+  private closed = false;
+  private backoffMs = 1000;
+  private reconnectTimer: number | null = null;
+  private pingTimer: number | null = null;
+  private onMessage: (msg: Record<string, unknown>) => void;
+  private onStatus: (connected: boolean) => void;
+
+  constructor(
+    onMessage: (msg: Record<string, unknown>) => void,
+    onStatus: (connected: boolean) => void
+  ) {
+    this.onMessage = onMessage;
+    this.onStatus = onStatus;
+  }
+
+  connect(meetingId: string) {
+    this.disconnect();
+    this.meetingId = meetingId;
+    this.closed = false;
+    this.backoffMs = 1000;
+    this._open();
+  }
+
+  private _open() {
+    if (this.closed || !this.meetingId) return;
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const url = `${proto}//${window.location.host}/ws/meetings/${this.meetingId}`;
+    const ws = new WebSocket(url);
+    this.ws = ws;
+
+    ws.onopen = () => {
+      this.backoffMs = 1000;
+      this.onStatus(true);
+      this.pingTimer = window.setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) ws.send('ping');
+      }, 20000);
+    };
+
+    ws.onmessage = (ev) => {
+      if (ev.data === 'pong') return;
+      try {
+        this.onMessage(JSON.parse(ev.data));
+      } catch {
+        // ignore non-json
+      }
+    };
+
+    ws.onclose = () => {
+      this.onStatus(false);
+      if (this.pingTimer) {
+        clearInterval(this.pingTimer);
+        this.pingTimer = null;
+      }
+      if (!this.closed) {
+        this.reconnectTimer = window.setTimeout(() => this._open(), this.backoffMs);
+        this.backoffMs = Math.min(10000, this.backoffMs * 2);
+      }
+    };
+
+    ws.onerror = () => {
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+    };
+  }
+
+  disconnect() {
+    this.closed = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+    }
+    this.onStatus(false);
+  }
+}

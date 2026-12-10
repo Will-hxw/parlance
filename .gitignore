@@ -1,0 +1,38 @@
+# Local private data, recordings, database & secrets (NEVER commit)
+data/
+settings.json
+*.local.json
+.env
+.env.*
+!.env.example
+
+# Personal draft notes (keep local only)
+需求.md
+系统架构与落地实施方案.md
+
+# Build / portable release outputs
+release/
+build/
+*.spec
+*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+backend/.venv/
+.pytest_cache/
+*.egg-info/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/tsconfig.tsbuildinfo
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

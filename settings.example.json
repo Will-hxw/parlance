@@ -1,0 +1,85 @@
+{
+  "theme": "paper",
+  "proxy_url": "",
+  "stt": {
+    "provider": "soniox",
+    "api_key": "",
+    "rt_model": "stt-rt-v6",
+    "async_model": "stt-async-v6",
+    "language_hints": [
+      "zh",
+      "en"
+    ],
+    "enable_speaker_diarization": true,
+    "enable_endpoint_detection": true,
+    "ws_url_override": "",
+    "api_base_override": ""
+  },
+  "llm_refine": {
+    "provider": "deepseek",
+    "protocol": "openai",
+    "base_url": "https://api.deepseek.com",
+    "api_key": "",
+    "model": "deepseek-flash",
+    "temperature": 0.15,
+    "timeout_sec": 45.0,
+    "max_tokens": 2048,
+    "extra_headers": {}
+  },
+  "llm_advisor": {
+    "provider": "deepseek",
+    "protocol": "openai",
+    "base_url": "https://api.deepseek.com",
+    "api_key": "",
+    "model": "deepseek-v4-pro",
+    "temperature": 0.35,
+    "timeout_sec": 90.0,
+    "max_tokens": 4096,
+    "extra_headers": {}
+  },
+  "llm_vision": {
+    "provider": "openai",
+    "protocol": "openai",
+    "base_url": "https://api.openai.com/v1",
+    "api_key": "",
+    "model": "gpt-6.2-sol",
+    "temperature": 0.25,
+    "timeout_sec": 90.0,
+    "max_tokens": 4096,
+    "extra_headers": {}
+  },
+  "llm_audio": {
+    "provider": "dashscope_qwen",
+    "protocol": "openai",
+    "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "api_key": "",
+    "model": "qwen3.5-omni-plus",
+    "temperature": 0.15,
+    "timeout_sec": 60.0,
+    "max_tokens": 2048,
+    "extra_headers": {}
+  },
+  "pipeline": {
+    "coalesce_sentence_pause_sec": 1.5,
+    "coalesce_incomplete_pause_sec": 2.6,
+    "coalesce_max_words": 160,
+    "coalesce_max_chars": 300,
+    "coalesce_max_duration_sec": 24.0,
+    "refine_concurrency": 3,
+    "advisor_auto_push": true,
+    "advisor_min_words": 100,
+    "advisor_cooldown_sec": 60,
+    "digest_interval_utterances": 18,
+    "digest_interval_sec": 300,
+    "vad_silence_hold_sec": 1.5,
+    "vad_energy_threshold": 0.012,
+    "timeline_order": "original_first"
+  },
+  "audio": {
+    "default_mode": "dual",
+    "mic_device_index": null,
+    "system_device_index": null,
+    "echo_guard_enabled": false,
+    "dual_independent_stt": true
+  }
+}

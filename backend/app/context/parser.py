@@ -1,0 +1,260 @@
+"""Multi-format document & image parser (PDF, DOCX, MD, TXT, PNG/JPG/WEBP) with chunking."""
+
+from __future__ import annotations
+
+import base64
+import io
+import logging
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+
+from PIL import Image
+
+from app.config import UPLOADS_DIR
+from app.llm.router import LLMRouter
+
+logger = logging.getLogger("meeting_ai.context")
+
+MAX_DOC_BYTES = 30 * 1024 * 1024
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_IMAGE_LONG_EDGE = 1920
+THUMB_LONG_EDGE = 320
+
+
+@dataclass
+class ParsedDocument:
+    doc_type: str
+    file_path: Path
+    thumb_path: str
+    raw_text: str
+    chunks: list[tuple[str, str]]  # (page_label, content)
+    file_size_bytes: int
+
+
+def chunk_text_with_overlap(
+    pages: list[tuple[str, str]],
+    chunk_size: int = 500,
+    overlap: int = 100,
+) -> list[tuple[str, str]]:
+    """Split (page_label, text) entries into overlapping chunks for FTS5 recall."""
+    chunks: list[tuple[str, str]] = []
+    step = max(100, chunk_size - overlap)
+    for page_label, text in pages:
+        cleaned = " ".join(text.split())
+        if not cleaned:
+            continue
+        if len(cleaned) <= chunk_size:
+            chunks.append((page_label, cleaned))
+            continue
+        start = 0
+        while start < len(cleaned):
+            piece = cleaned[start : start + chunk_size].strip()
+            if piece:
+                chunks.append((page_label, piece))
+            if start + chunk_size >= len(cleaned):
+                break
+            start += step
+    return chunks
+
+
+def save_and_resize_image(
+    raw_bytes: bytes,
+    meeting_id: str,
+    original_filename: str = "clipboard.png",
+) -> tuple[Path, Path, str]:
+    """Compress image to <= 1920px long edge, generate 320px thumbnail, return (path, thumb_path, data_uri)."""
+    if len(raw_bytes) > MAX_IMAGE_BYTES:
+        raise ValueError("图片体积超过 10MB 限制，请压缩后再上传")
+
+    target_dir = UPLOADS_DIR / meeting_id
+    target_dir.mkdir(parents=True, exist_ok=True)
+    uid = uuid.uuid4().hex[:10]
+
+    img = Image.open(io.BytesIO(raw_bytes))
+    if img.mode not in ("RGB", "L"):
+        img = img.convert("RGB")
+
+    # Main compressed JPEG/PNG
+    main_img = img.copy()
+    main_img.thumbnail((MAX_IMAGE_LONG_EDGE, MAX_IMAGE_LONG_EDGE), Image.Resampling.LANCZOS)
+    main_path = target_dir / f"{uid}_{Path(original_filename).stem[:32]}.jpg"
+    main_buf = io.BytesIO()
+    main_img.save(main_buf, format="JPEG", quality=86, optimize=True)
+    main_bytes = main_buf.getvalue()
+    main_path.write_bytes(main_bytes)
+
+    # Thumbnail
+    thumb_img = img.copy()
+    thumb_img.thumbnail((THUMB_LONG_EDGE, THUMB_LONG_EDGE), Image.Resampling.LANCZOS)
+    thumb_path = target_dir / f"{uid}_thumb.jpg"
+    thumb_img.save(thumb_path, format="JPEG", quality=78)
+
+    b64 = base64.b64encode(main_bytes).decode("ascii")
+    data_uri = f"data:image/jpeg;base64,{b64}"
+    return main_path, thumb_path, data_uri
+
+
+def parse_plain_text(raw_bytes: bytes, filename: str) -> list[tuple[str, str]]:
+    text = raw_bytes.decode("utf-8", errors="replace")
+    return [(filename, text)]
+
+
+def parse_docx_bytes(raw_bytes: bytes) -> list[tuple[str, str]]:
+    import docx  # python-docx
+
+    doc = docx.Document(io.BytesIO(raw_bytes))
+    sections: list[tuple[str, str]] = []
+    current_label = "正文"
+    buf: list[str] = []
+
+    def flush() -> None:
+        if buf:
+            sections.append((current_label, "\n".join(buf)))
+            buf.clear()
+
+    for p in doc.paragraphs:
+        txt = p.text.strip()
+        if not txt:
+            continue
+        style_name = (p.style.name or "").lower() if p.style else ""
+        if "heading" in style_name or "标题" in style_name:
+            flush()
+            current_label = txt[:40]
+            buf.append(f"## {txt}")
+        else:
+            buf.append(txt)
+
+    for idx, table in enumerate(doc.tables, start=1):
+        rows_md: list[str] = []
+        for row in table.rows:
+            cells = [c.text.strip().replace("\n", " ") for c in row.cells]
+            if any(cells):
+                rows_md.append("| " + " | ".join(cells) + " |")
+        if rows_md:
+            buf.append(f"\n[表格 {idx}]\n" + "\n".join(rows_md))
+
+    flush()
+    return sections or [("正文", "")]
+
+
+async def parse_pdf_bytes(
+    raw_bytes: bytes,
+    llm_router: LLMRouter | None = None,
+    max_ocr_pages: int = 8,
+) -> list[tuple[str, str]]:
+    import fitz  # PyMuPDF
+
+    pages: list[tuple[str, str]] = []
+    ocr_count = 0
+    with fitz.open(stream=raw_bytes, filetype="pdf") as pdf:
+        for i, page in enumerate(pdf, start=1):
+            label = f"P.{i}"
+            txt = page.get_text("text").strip()
+            # If scanned page or pure slide image, optionally run vision model
+            if len(txt) < 30 and llm_router and llm_router.get_slot("llm_vision").api_key.strip() and ocr_count < max_ocr_pages:
+                try:
+                    pix = page.get_pixmap(dpi=150)
+                    b64 = base64.b64encode(pix.tobytes("jpeg")).decode("ascii")
+                    ocr_txt = await analyze_image_with_vision(
+                        llm_router,
+                        f"data:image/jpeg;base64,{b64}",
+                        hint=f"这是 PDF 文档第 {i} 页（可能是扫描件或 PPT 图表）。",
+                    )
+                    if ocr_txt:
+                        txt = f"{txt}\n[图像解析]\n{ocr_txt}".strip()
+                    ocr_count += 1
+                except Exception as exc:
+                    logger.warning("PDF page %d vision fallback failed: %s", i, exc)
+            if txt:
+                pages.append((label, txt))
+    return pages
+
+
+async def analyze_image_with_vision(
+    llm_router: LLMRouter,
+    image_data_uri: str,
+    hint: str = "",
+) -> str:
+    """Use llm_vision slot to extract OCR text and structured diagram insights."""
+    if not llm_router.get_slot("llm_vision").api_key.strip():
+        return "[未配置视觉模型 API Key，已保存原图与缩略图，配置槽位 3 后即可自动解析图内文字与图表]"
+    prompt = (
+        f"{hint}\n"
+        "请用简洁、高密度的中文解析这张会议资料图片/PPT：\n"
+        "1. **图中关键文字与术语**（保留原始英文专有名词、指标数字、公式名称）；\n"
+        "2. **图表/架构核心结论**（2~4 条要点说清它想表达什么）。\n"
+        "不要写客套话。"
+    ).strip()
+    resp = await llm_router.complete(
+        "llm_vision",
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": image_data_uri}},
+                ],
+            }
+        ],
+        max_tokens=1200,
+    )
+    return resp.content.strip()
+
+
+async def ingest_uploaded_file(
+    meeting_id: str,
+    filename: str,
+    raw_bytes: bytes,
+    llm_router: LLMRouter | None = None,
+) -> ParsedDocument:
+    ext = Path(filename).suffix.lower()
+    if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"):
+        main_path, thumb_path, data_uri = save_and_resize_image(raw_bytes, meeting_id, filename)
+        parsed_text = await analyze_image_with_vision(
+            llm_router, data_uri, hint=f"会议资料图片：{filename}"
+        ) if llm_router else ""
+        chunks = chunk_text_with_overlap([(f"图片:{filename}", parsed_text)])
+        return ParsedDocument(
+            doc_type="image",
+            file_path=main_path,
+            thumb_path=str(thumb_path),
+            raw_text=parsed_text,
+            chunks=chunks,
+            file_size_bytes=len(raw_bytes),
+        )
+
+    if len(raw_bytes) > MAX_DOC_BYTES:
+        raise ValueError("文档体积超过 30MB 限制")
+
+    target_dir = UPLOADS_DIR / meeting_id
+    target_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = f"{uuid.uuid4().hex[:8]}_{Path(filename).name}"
+    saved_path = target_dir / safe_name
+    saved_path.write_bytes(raw_bytes)
+
+    if ext == ".pdf":
+        doc_type = "pdf"
+        pages = await parse_pdf_bytes(raw_bytes, llm_router=llm_router)
+    elif ext == ".docx":
+        doc_type = "docx"
+        pages = parse_docx_bytes(raw_bytes)
+    elif ext in (".md", ".markdown"):
+        doc_type = "md"
+        pages = parse_plain_text(raw_bytes, filename)
+    elif ext == ".txt":
+        doc_type = "txt"
+        pages = parse_plain_text(raw_bytes, filename)
+    else:
+        raise ValueError(f"暂不支持的文件格式：{ext}（支持 .pdf, .docx, .md, .txt, .png, .jpg, .webp）")
+
+    raw_text = "\n\n".join(f"[{lbl}]\n{txt}" for lbl, txt in pages if txt.strip())
+    chunks = chunk_text_with_overlap(pages)
+    return ParsedDocument(
+        doc_type=doc_type,
+        file_path=saved_path,
+        thumb_path="",
+        raw_text=raw_text,
+        chunks=chunks,
+        file_size_bytes=len(raw_bytes),
+    )

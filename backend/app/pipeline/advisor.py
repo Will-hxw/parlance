@@ -1,0 +1,321 @@
+"""Real-time AI Meeting Advisor Cards, Live Digest rolling cognition, and Always-On Copilot Chat."""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+from pathlib import Path
+from typing import Any, AsyncIterator, Awaitable, Callable
+
+from app.context.memory import ContextAssembler, format_timestamp_ms
+from app.db.repository import MeetingRepository
+from app.llm.router import LLMRouter
+from app.pipeline.prompts import (
+    AdvisorCardSchema,
+    LiveDigestSchema,
+    build_advisor_card_messages,
+    build_copilot_chat_messages,
+    build_live_digest_messages,
+)
+
+logger = logging.getLogger("meeting_ai.pipeline.advisor")
+
+BroadcastFn = Callable[[str, dict], Awaitable[None]]
+
+
+class MeetingAdvisorEngine:
+    def __init__(
+        self,
+        repo: MeetingRepository,
+        llm_router: LLMRouter,
+        assembler: ContextAssembler,
+        broadcast: BroadcastFn,
+    ) -> None:
+        self.repo = repo
+        self.llm_router = llm_router
+        self.assembler = assembler
+        self.broadcast = broadcast
+
+    def _summarize_recent_advisor_cards(self, meeting_id: str, limit: int = 3) -> str:
+        cards = self.repo.list_advisor_cards(meeting_id)[:limit]
+        if not cards:
+            return ""
+        blocks: list[str] = []
+        for idx, c in enumerate(cards, start=1):
+            lines = [f"{idx}. [{c.get('topic_tag', '洞察')}] {c.get('insight_zh', '')}"]
+            for qi, q in enumerate(c.get("questions") or [], start=1):
+                angle = q.get("angle_zh", "") if isinstance(q, dict) else ""
+                en = q.get("speakable_en", "") if isinstance(q, dict) else ""
+                lines.append(f"   - 建议追问{qi}：{angle} | 英文：\"{en}\"")
+            blocks.append("\n".join(lines))
+        return "\n".join(blocks)[:1800]
+
+    async def generate_advisor_card(
+        self,
+        meeting_id: str,
+        *,
+        trigger_type: str = "manual",
+        utterance_ids: list[str] | None = None,
+        action_hint: str = "",
+    ) -> dict[str, Any]:
+        """Generate a high-density Advisor Card with Chinese insight + speakable English questions."""
+        speakers = {s["id"]: s for s in self.repo.list_speakers(meeting_id)}
+        target_utts: list[dict] = []
+        if utterance_ids:
+            for uid in utterance_ids:
+                u = self.repo.get_utterance(uid)
+                if u:
+                    target_utts.append(u)
+        else:
+            target_utts = self.repo.list_recent_utterances(meeting_id, limit=6)
+
+        focus_lines: list[str] = []
+        for u in target_utts:
+            sp = speakers.get(u["speaker_id"], {})
+            ts = format_timestamp_ms(int(u.get("start_ms", 0)))
+            focus_lines.append(
+                f"[{ts}] {sp.get('display_name', 'Speaker')}: "
+                f"{u.get('corrected_text', '')}\n意译: {u.get('semantic_translation', '')}"
+            )
+        focus_text = "\n".join(focus_lines)
+
+        # Offline rehearsal demo fallback if user hasn't entered an LLM key yet
+        advisor_slot = self.llm_router.get_slot("llm_advisor")
+        if not advisor_slot.api_key.strip():
+            card = self.repo.create_advisor_card(
+                meeting_id=meeting_id,
+                trigger_type=trigger_type,
+                source_utterance_ids=[u["id"] for u in target_utts],
+                topic_tag="128K 量化与微调边界",
+                insight_zh=(
+                    "专家指出超过 64K 后单靠 LoRA 与激进 4-bit KV Cache 量化会导致检索困惑度飙升，核心原因在于未保留开头 Sink Tokens 为 FP16；"
+                    "这正好解释了你们背景文档第 3 页在 32K 稳定但担心 128K 坍塌的隐患。"
+                ),
+                questions=[
+                    {
+                        "angle_zh": "追问 FP16 Sink Token 只需保留多少个，以及是否需要搭配特定滑窗策略",
+                        "speakable_en": "That's super helpful—roughly how many initial sink tokens do you usually keep in FP16 to stabilize 128K retrieval?",
+                    },
+                    {
+                        "angle_zh": "确认大 Batch 下将 Gradient Clipping 收紧至 0.5 时，学习率预热步数应如何配比",
+                        "speakable_en": "When you tighten gradient clipping down to 0.5 at batch size 128, how much longer would you extend the warmup schedule?",
+                    },
+                ],
+                perspective_zh="你们可顺势提出：下周先在 128K 基准上对比「FP16 Sink Tokens + INT4 KV」与「全量 FP16」的显存/召回帕累托前沿。",
+            )
+            await self.broadcast(meeting_id, {"type": "advisor_card_created", "card": card})
+            return card
+
+        ctx = self.assembler.assemble(
+            meeting_id,
+            recent_limit=20,
+            recall_query=focus_text[:400] or action_hint,
+        )
+        recent_cards_summary = self._summarize_recent_advisor_cards(meeting_id, limit=3)
+        messages = build_advisor_card_messages(
+            l1_static_anchor=ctx.l1_static_anchor,
+            l2_rolling_digest=ctx.l2_rolling_digest,
+            l3_recent_window=ctx.l3_recent_window,
+            l4_recalled=ctx.l4_recalled_evidence,
+            focus_utterances_text=focus_text,
+            recent_cards_summary=recent_cards_summary,
+            action_hint=action_hint,
+        )
+        parsed, resp = await self.llm_router.complete_structured(
+            "llm_advisor", messages, AdvisorCardSchema
+        )
+        total_cost = self.repo.add_meeting_cost(meeting_id, resp.usage.estimated_cost_usd)
+        card = self.repo.create_advisor_card(
+            meeting_id=meeting_id,
+            trigger_type=trigger_type,
+            source_utterance_ids=[u["id"] for u in target_utts],
+            topic_tag=parsed.topic_tag.strip() or "实时洞察",
+            insight_zh=parsed.insight_zh.strip(),
+            questions=[q.model_dump() for q in parsed.questions],
+            perspective_zh=parsed.perspective_zh.strip(),
+        )
+        await self.broadcast(meeting_id, {"type": "advisor_card_created", "card": card})
+        await self.broadcast(
+            meeting_id, {"type": "cost_updated", "estimated_cost_usd": round(total_cost, 5)}
+        )
+        return card
+
+    async def refresh_live_digest(self, meeting_id: str) -> dict[str, Any]:
+        """Incrementally update the structured rolling Live Digest."""
+        latest = self.repo.get_latest_digest(meeting_id)
+        last_seq = int(latest["last_utterance_seq"]) if latest else 0
+        all_utts = self.repo.list_utterances(meeting_id)
+        new_utts = [u for u in all_utts if int(u["seq_no"]) > last_seq]
+        if not new_utts and latest:
+            return latest
+
+        target_utts = new_utts if new_utts else all_utts[-25:]
+        max_seq = max((int(u["seq_no"]) for u in all_utts), default=0)
+        speakers = {s["id"]: s for s in self.repo.list_speakers(meeting_id)}
+
+        lines = [
+            f"[{format_timestamp_ms(int(u.get('start_ms', 0)))}] "
+            f"{speakers.get(u['speaker_id'], {}).get('display_name', 'Speaker')}: "
+            f"{u.get('corrected_text', '')} | 译: {u.get('semantic_translation', '')}"
+            for u in target_utts
+        ]
+        new_text = "\n".join(lines)
+
+        advisor_slot = self.llm_router.get_slot("llm_advisor")
+        if not advisor_slot.api_key.strip():
+            digest = self.repo.create_live_digest(
+                meeting_id=meeting_id,
+                last_utterance_seq=max_seq,
+                current_topic="128K 长上下文 KV Cache 量化与大 Batch LoRA 微调稳定性",
+                key_points=[
+                    {"speaker": "专家", "point": "超过 64K 后单用 LoRA 表现下降；INT4 KV Cache 量化必须保留开头 Sink Tokens 为 FP16 否则困惑度飙升"},
+                    {"speaker": "我方团队", "point": "32K 内 INT4 量化稳定，但 Batch Size=128 微调在 300 步出现 Loss 毛刺"},
+                    {"speaker": "专家", "point": "大 Batch 微调需将 Gradient Clipping 收紧至 0.5 并拉长学习率 Warmup"},
+                ],
+                consensus=["128K 量化需采用 FP16 Sink Tokens 混合精度策略", "大 Batch 训练采用 0.5 梯度裁剪阈值"],
+                open_questions=["FP16 Sink Tokens 的最优保留数量是多少？", "128K 场景下是否需要同步提高 LoRA Rank？"],
+                action_items=[{"owner": "我方团队", "task": "下周完成 FP16 Sink Tokens + Gradient Clipping 0.5 的 128K 对照实验并回同步", "deadline": "下周"}],
+            )
+            await self.broadcast(meeting_id, {"type": "digest_updated", "digest": digest})
+            return digest
+
+        ctx = self.assembler.assemble(meeting_id, recent_limit=5)
+        prev_json = (
+            json.dumps(
+                {
+                    "current_topic": latest.get("current_topic", ""),
+                    "key_points": latest.get("key_points", []),
+                    "consensus": latest.get("consensus", []),
+                    "open_questions": latest.get("open_questions", []),
+                    "action_items": latest.get("action_items", []),
+                },
+                ensure_ascii=False,
+            )
+            if latest
+            else ""
+        )
+        messages = build_live_digest_messages(
+            l1_static_anchor=ctx.l1_static_anchor,
+            previous_digest_json=prev_json,
+            new_utterances_text=new_text,
+        )
+        parsed, resp = await self.llm_router.complete_structured(
+            "llm_advisor", messages, LiveDigestSchema
+        )
+        total_cost = self.repo.add_meeting_cost(meeting_id, resp.usage.estimated_cost_usd)
+        digest = self.repo.create_live_digest(
+            meeting_id=meeting_id,
+            last_utterance_seq=max_seq,
+            current_topic=parsed.current_topic.strip(),
+            key_points=[kp.model_dump() for kp in parsed.key_points],
+            consensus=parsed.consensus,
+            open_questions=parsed.open_questions,
+            action_items=[ai.model_dump() for ai in parsed.action_items],
+        )
+        await self.broadcast(meeting_id, {"type": "digest_updated", "digest": digest})
+        await self.broadcast(
+            meeting_id, {"type": "cost_updated", "estimated_cost_usd": round(total_cost, 5)}
+        )
+        return digest
+
+    async def stream_copilot_chat(
+        self,
+        meeting_id: str,
+        user_question: str,
+        *,
+        image_path: str = "",
+        quoted_utterance_id: str = "",
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Persist user message, stream assistant reply with full L1+L2+L3+L4 context (+ optional image)."""
+        user_msg = self.repo.create_chat_message(
+            meeting_id=meeting_id,
+            role="user",
+            content=user_question,
+            image_path=image_path,
+            quoted_utterance_id=quoted_utterance_id,
+        )
+        yield {"type": "user_message", "message": user_msg}
+
+        quoted_text = ""
+        if quoted_utterance_id:
+            qu = self.repo.get_utterance(quoted_utterance_id)
+            if qu:
+                sp = self.repo.get_speaker(qu["speaker_id"]) or {}
+                quoted_text = (
+                    f"{sp.get('display_name', 'Speaker')}: {qu.get('corrected_text', '')}\n"
+                    f"意译: {qu.get('semantic_translation', '')}"
+                )
+
+        image_data_uri = ""
+        if image_path and Path(image_path).exists():
+            raw = Path(image_path).read_bytes()
+            b64 = base64.b64encode(raw).decode("ascii")
+            image_data_uri = f"data:image/jpeg;base64,{b64}"
+
+        # Column-3 Copilot Chat unified on Slot 3 (llm_vision: text + multimodal vision in one brain),
+        # gracefully falling back to Slot 2 (llm_advisor) only if Slot 3 key is unset.
+        slot3 = self.llm_router.get_slot("llm_vision")
+        slot2 = self.llm_router.get_slot("llm_advisor")
+        slot_name = "llm_vision" if slot3.api_key.strip() else "llm_advisor"
+        slot_cfg = slot3 if slot_name == "llm_vision" else slot2
+
+        if not slot_cfg.api_key.strip():
+            # Helpful rehearsal demo answer referencing actual SQLite FTS5 recalled evidence!
+            ctx = self.assembler.assemble(
+                meeting_id, recent_limit=12, recall_query=f"{user_question} {quoted_text}"
+            )
+            demo_reply = (
+                "（当前处于**未填写大模型 API Key 的本地彩排模式**，以下展示系统已自动装配好的上下文召回验证）\n\n"
+                f"**已检索到与你问题相关的背景/历史依据：**\n{ctx.l4_recalled_evidence or ctx.l3_recent_window[:500]}\n\n"
+                "**参考地道英文表达（示例）：**\n"
+                "> *\"Could you clarify how that interacts with our earlier 32K benchmark results?\"*\n\n"
+                "在右上角「设置中心」填入你的 API Key 后，这里将实时调用旗舰模型流式回复。"
+            )
+            yield {"type": "delta", "text": demo_reply}
+            assistant_msg = self.repo.create_chat_message(
+                meeting_id=meeting_id, role="assistant", content=demo_reply
+            )
+            yield {"type": "done", "message": assistant_msg}
+            return
+
+        ctx = self.assembler.assemble(
+            meeting_id, recent_limit=22, recall_query=f"{user_question} {quoted_text}"
+        )
+        raw_history = self.repo.list_chat_messages(meeting_id)[:-1]
+        # Preserve recent images (last 2) in chat history so follow-up text questions can still see the slide!
+        history_enriched: list[dict[str, Any]] = []
+        img_budget = 2
+        for h in reversed(raw_history[-8:]):
+            item = dict(h)
+            hp = h.get("image_path") or ""
+            if slot_name == "llm_vision" and hp and img_budget > 0 and Path(hp).exists():
+                b64_h = base64.b64encode(Path(hp).read_bytes()).decode("ascii")
+                item["image_data_uri"] = f"data:image/jpeg;base64,{b64_h}"
+                img_budget -= 1
+            history_enriched.append(item)
+        history_enriched.reverse()
+
+        recent_advisor_summary = self._summarize_recent_advisor_cards(meeting_id, limit=3)
+        messages = build_copilot_chat_messages(
+            l1_static_anchor=ctx.l1_static_anchor,
+            l2_rolling_digest=ctx.l2_rolling_digest,
+            l3_recent_window=ctx.l3_recent_window,
+            l4_recalled=ctx.l4_recalled_evidence,
+            chat_history=history_enriched,
+            user_question=user_question,
+            recent_advisor_summary=recent_advisor_summary,
+            quoted_utterance_text=quoted_text,
+            image_data_uri=image_data_uri,
+        )
+
+        chunks: list[str] = []
+        async for delta in self.llm_router.stream_chat(slot_name, messages):
+            chunks.append(delta)
+            yield {"type": "delta", "text": delta}
+
+        full_reply = "".join(chunks).strip() or "（模型未返回内容）"
+        assistant_msg = self.repo.create_chat_message(
+            meeting_id=meeting_id, role="assistant", content=full_reply
+        )
+        yield {"type": "done", "message": assistant_msg}

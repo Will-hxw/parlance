@@ -1,0 +1,419 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { marked } from 'marked';
+import { ImagePlus, Loader2, PanelRightClose, X } from 'lucide-react';
+import { api } from '../api/client';
+import { useMeetingStore } from '../stores/meetingStore';
+
+const QUICK_CAPSULES = [
+  { label: '拟英文', prompt: '请把我的想法译成委婉自然的会议英文：' },
+  { label: '近5分钟', prompt: '用 3 条要点总结近 5 分钟的核心态度与结论。' },
+  { label: '找漏洞', prompt: '指出刚才论述的隐含前提、边界条件或与背景资料冲突之处。' },
+  { label: '核资料', prompt: '核对刚才的观点与已上传资料的数据结论是否一致，注明页码。' },
+];
+
+function renderMarkdownHtml(md: string): string {
+  return marked.parse(md || '', { async: false, breaks: true }) as string;
+}
+
+function uploadPathToUrl(filePath?: string): string {
+  if (!filePath) return '';
+  const normalized = filePath.replace(/\\/g, '/');
+  const marker = '/uploads/';
+  const idx = normalized.lastIndexOf(marker);
+  if (idx >= 0) {
+    return `/api/uploads/${normalized.slice(idx + marker.length)}`;
+  }
+  return '';
+}
+
+export const ChatColumn: React.FC = () => {
+  const {
+    meeting,
+    settings,
+    utterances,
+    speakers,
+    chatMessages,
+    quotedUtteranceId,
+    setQuotedUtteranceId,
+    appendChatMessage,
+    toggleChatColumn,
+    pushToast,
+  } = useMeetingStore();
+
+  const [chatInput, setChatInput] = useState('');
+  const [chatSending, setChatSending] = useState(false);
+  const [streamingReply, setStreamingReply] = useState('');
+  const [pastedImage, setPastedImage] = useState<{
+    image_path: string;
+    thumb_url: string;
+  } | null>(null);
+  const [uploadingImage, setUploadingImage] = useState(false);
+
+  const chatEndRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const imgFileRef = useRef<HTMLInputElement>(null);
+
+  const speakerMap = useMemo(() => {
+    const m: Record<string, string> = {};
+    for (const s of speakers) m[s.id] = s.display_name;
+    return m;
+  }, [speakers]);
+
+  const utteranceMap = useMemo(() => {
+    const m: Record<string, (typeof utterances)[number]> = {};
+    for (const u of utterances) m[u.id] = u;
+    return m;
+  }, [utterances]);
+
+  const quotedUtt = useMemo(
+    () => (quotedUtteranceId ? utteranceMap[quotedUtteranceId] || null : null),
+    [quotedUtteranceId, utteranceMap]
+  );
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [chatMessages.length, streamingReply, chatSending]);
+
+  useEffect(() => {
+    if (quotedUtteranceId) {
+      inputRef.current?.focus();
+    }
+  }, [quotedUtteranceId]);
+
+  if (!meeting) return null;
+
+  const activeModel =
+    (settings?.llm_vision?.has_api_key || settings?.llm_vision?.api_key
+      ? settings?.llm_vision?.model
+      : settings?.llm_advisor?.model) || 'gpt-6.2-sol';
+
+  const uploadImageFile = async (file: File) => {
+    setUploadingImage(true);
+    try {
+      const dataUri = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('读取图片失败'));
+        reader.readAsDataURL(file);
+      });
+      const res = await api.pasteImage(meeting.id, {
+        data_uri: dataUri,
+        filename: file.name || `ppt_${Date.now()}.png`,
+        add_to_context: false,
+      });
+      setPastedImage({
+        image_path: res.image_path,
+        thumb_url: res.thumb_url,
+      });
+    } catch (err) {
+      pushToast('error', (err as Error).message);
+    } finally {
+      setUploadingImage(false);
+    }
+  };
+
+  const handlePaste = async (e: React.ClipboardEvent) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (const item of Array.from(items)) {
+      if (item.type.startsWith('image/')) {
+        e.preventDefault();
+        const file = item.getAsFile();
+        if (file) {
+          await uploadImageFile(file);
+        }
+        return;
+      }
+    }
+  };
+
+  const handleSendChat = async (overrideText?: string) => {
+    const text = (overrideText ?? chatInput).trim();
+    if ((!text && !pastedImage) || chatSending) return;
+
+    setChatSending(true);
+    setStreamingReply('');
+
+    const imgPath = pastedImage?.image_path || '';
+    const qId = quotedUtteranceId || '';
+
+    setChatInput('');
+    setPastedImage(null);
+    setQuotedUtteranceId(null);
+
+    try {
+      let acc = '';
+      await api.streamChat(
+        meeting.id,
+        { content: text, image_path: imgPath, quoted_utterance_id: qId },
+        (evt) => {
+          if (evt.type === 'user_message' && evt.message) {
+            appendChatMessage(evt.message as never);
+          } else if (evt.type === 'delta') {
+            acc += String(evt.text || '');
+            setStreamingReply(acc);
+          } else if (evt.type === 'done' && evt.message) {
+            setStreamingReply('');
+            appendChatMessage(evt.message as never);
+          } else if (evt.type === 'error') {
+            pushToast('error', String(evt.message || '回复失败'));
+          }
+        }
+      );
+    } catch (err) {
+      pushToast('error', (err as Error).message);
+    } finally {
+      setChatSending(false);
+    }
+  };
+
+  return (
+    <section
+      className="flex h-full flex-col overflow-hidden"
+      style={{ background: 'var(--bg-canvas)' }}
+      onPaste={handlePaste}
+    >
+      {/* Header aligned to 56px with left & middle columns */}
+      <div className="flex h-14 shrink-0 items-center justify-between gap-2 px-4">
+        <div className="flex min-w-0 items-center gap-2">
+          <h2 className="shrink-0 text-[13.5px] font-semibold" style={{ color: 'var(--ink-primary)' }}>
+            对话
+          </h2>
+          <span
+            className="font-mono-meta max-w-[136px] truncate rounded-[8px] px-2 py-0.5 text-[11px]"
+            style={{ background: 'var(--surface)', color: 'var(--ink-muted)' }}
+            title={activeModel}
+          >
+            {activeModel}
+          </span>
+        </div>
+
+        <button
+          onClick={() => toggleChatColumn(false)}
+          title="收起对话列"
+          className="tactile flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] bg-transparent hover:bg-[var(--surface)]"
+          style={{ color: 'var(--ink-muted)' }}
+        >
+          <PanelRightClose size={15} />
+        </button>
+      </div>
+
+      {/* Full-height scrollable message list */}
+      <div className="flex-1 space-y-3 overflow-y-auto px-4 pb-3">
+        {chatMessages.length === 0 && !chatSending ? (
+          <div
+            className="rounded-[16px] p-7 text-center"
+            style={{ background: 'var(--surface)' }}
+          >
+            <p className="text-[14px] font-medium" style={{ color: 'var(--ink-primary)' }}>
+              随时提问
+            </p>
+            <p className="mt-1.5 text-[12.5px] leading-relaxed" style={{ color: 'var(--ink-muted)' }}>
+              共享全场脉络与背景文档
+              <br />
+              支持引用发言与 Ctrl+V 贴图追问
+            </p>
+          </div>
+        ) : (
+          <>
+            {chatMessages.map((msg) => {
+              const isUser = msg.role === 'user';
+              const imgUrl = uploadPathToUrl(msg.image_path);
+              const qUtt = msg.quoted_utterance_id ? utteranceMap[msg.quoted_utterance_id] : null;
+              return (
+                <div
+                  key={msg.id}
+                  className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
+                >
+                  <div
+                    className={`max-w-[92%] rounded-[16px] px-3.5 py-2.5 text-[13.5px] ${
+                      isUser ? 'rounded-br-[6px]' : 'rounded-bl-[6px]'
+                    }`}
+                    style={{
+                      background: isUser ? 'var(--cta-bg)' : 'var(--surface)',
+                      color: isUser ? 'var(--cta-ink)' : 'var(--ink-primary)',
+                    }}
+                  >
+                    {isUser && qUtt && (
+                      <div
+                        className="mb-1.5 truncate rounded-[8px] px-2 py-1 text-[11px] opacity-85"
+                        style={{
+                          background: 'color-mix(in srgb, var(--cta-ink) 12%, transparent)',
+                        }}
+                      >
+                        引用 {speakerMap[qUtt.speaker_id] || 'Speaker'}：{qUtt.corrected_text}
+                      </div>
+                    )}
+
+                    {isUser && imgUrl && (
+                      <a href={imgUrl} target="_blank" rel="noreferrer" className="mb-2 block">
+                        <img
+                          src={imgUrl}
+                          alt="截屏"
+                          className="max-h-40 w-auto rounded-[10px] object-contain"
+                        />
+                      </a>
+                    )}
+
+                    {isUser ? (
+                      <p className="m-0 whitespace-pre-wrap break-words leading-relaxed">
+                        {msg.content}
+                      </p>
+                    ) : (
+                      <div
+                        className="prose-editorial break-words text-[13.5px]"
+                        dangerouslySetInnerHTML={{ __html: renderMarkdownHtml(msg.content) }}
+                      />
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+
+            {chatSending && (
+              <div className="flex flex-col items-start">
+                <div
+                  className="max-w-[92%] rounded-[16px] rounded-bl-[6px] px-3.5 py-2.5"
+                  style={{ background: 'var(--selected-fill)' }}
+                >
+                  {streamingReply ? (
+                    <div
+                      className="prose-editorial break-words text-[13.5px]"
+                      dangerouslySetInnerHTML={{ __html: renderMarkdownHtml(streamingReply) }}
+                    />
+                  ) : (
+                    <div
+                      className="flex items-center gap-2 text-[12.5px]"
+                      style={{ color: 'var(--selected-ink)' }}
+                    >
+                      <Loader2 size={13} className="animate-spin" />
+                      <span>思考中...</span>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </>
+        )}
+        <div ref={chatEndRef} />
+      </div>
+
+      {/* Bottom Composer */}
+      <div className="shrink-0 px-3.5 pb-3 pt-1">
+        {/* Compact quick pills */}
+        <div className="no-scrollbar mb-2 flex flex-wrap items-center gap-1.5">
+          {QUICK_CAPSULES.map((c) => (
+            <button
+              key={c.label}
+              disabled={chatSending}
+              onClick={() => {
+                if (c.label === '拟英文') {
+                  setChatInput(c.prompt);
+                  inputRef.current?.focus();
+                } else {
+                  handleSendChat(c.prompt);
+                }
+              }}
+              className="tactile btn-surface rounded-[9px] px-2.5 py-1 text-[12px] font-medium"
+              style={{ color: 'var(--ink-secondary)' }}
+            >
+              {c.label}
+            </button>
+          ))}
+        </div>
+
+        {/* Quoted utterance & pasted screenshot previews */}
+        {(quotedUtt || pastedImage) && (
+          <div className="mb-2 flex flex-wrap items-center gap-1.5">
+            {quotedUtt && (
+              <div
+                className="inline-flex max-w-full items-center gap-1.5 rounded-[10px] px-2.5 py-1 text-[11.5px]"
+                style={{ background: 'var(--selected-fill)', color: 'var(--selected-ink)' }}
+              >
+                <span className="max-w-[200px] truncate">
+                  {speakerMap[quotedUtt.speaker_id] || 'Speaker'}：{quotedUtt.corrected_text}
+                </span>
+                <button
+                  onClick={() => setQuotedUtteranceId(null)}
+                  className="shrink-0 bg-transparent"
+                  style={{ color: 'var(--selected-ink)' }}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            )}
+
+            {pastedImage && (
+              <div
+                className="inline-flex items-center gap-2 rounded-[10px] px-2 py-1 text-[11.5px]"
+                style={{ background: 'var(--surface)' }}
+              >
+                <img
+                  src={pastedImage.thumb_url}
+                  alt=""
+                  className="h-7 w-10 rounded-[6px] object-cover"
+                />
+                <span style={{ color: 'var(--ink-secondary)' }}>已附图</span>
+                <button
+                  onClick={() => setPastedImage(null)}
+                  className="shrink-0 bg-transparent"
+                  style={{ color: 'var(--ink-muted)' }}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Borderless tactile composer */}
+        <div className="chat-composer-form flex items-end gap-1.5 p-2">
+          <input
+            ref={imgFileRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              e.target.value = '';
+              if (f) uploadImageFile(f);
+            }}
+          />
+          <button
+            type="button"
+            disabled={uploadingImage || chatSending}
+            onClick={() => imgFileRef.current?.click()}
+            title="附截图（也可直接 Ctrl+V）"
+            className="tactile flex h-8.5 w-8.5 shrink-0 items-center justify-center rounded-[10px] bg-transparent hover:bg-[var(--bg-canvas)]"
+            style={{ color: 'var(--ink-muted)' }}
+          >
+            {uploadingImage ? <Loader2 size={14} className="animate-spin" /> : <ImagePlus size={15} />}
+          </button>
+
+          <textarea
+            ref={inputRef}
+            rows={1}
+            value={chatInput}
+            onChange={(e) => setChatInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                handleSendChat();
+              }
+            }}
+            placeholder="提问，或 Ctrl+V 贴图..."
+            className="max-h-28 min-h-[34px] flex-1 resize-none bg-transparent px-1 py-1.5 text-[13.5px] leading-snug outline-none"
+            style={{ color: 'var(--ink-primary)' }}
+          />
+          <button
+            disabled={chatSending || (!chatInput.trim() && !pastedImage)}
+            onClick={() => handleSendChat()}
+            className="tactile btn-cta h-8.5 shrink-0 rounded-[10px] px-3.5 text-[12.5px] font-medium"
+          >
+            {chatSending ? <Loader2 size={13} className="animate-spin" /> : '发送'}
+          </button>
+        </div>
+      </div>
+    </section>
+  );
+};

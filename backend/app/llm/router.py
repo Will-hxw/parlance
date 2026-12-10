@@ -1,0 +1,573 @@
+"""Unified multi-provider async LLM router (OpenAI-compatible, Gemini, Anthropic)."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import logging
+import time
+import wave
+from dataclasses import dataclass, field
+from typing import Any, AsyncIterator, Literal
+
+import httpx
+from pydantic import BaseModel
+
+from app.config import LLMSlotConfig, SettingsManager
+from app.llm.json_repair import parse_structured, strip_thinking_blocks
+
+logger = logging.getLogger("meeting_ai.llm")
+
+SlotName = Literal["llm_refine", "llm_advisor", "llm_vision", "llm_audio"]
+
+
+@dataclass
+class LLMUsage:
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+
+
+@dataclass
+class LLMResponse:
+    content: str
+    reasoning_content: str = ""
+    usage: LLMUsage = field(default_factory=LLMUsage)
+    latency_ms: int = 0
+    model: str = ""
+
+
+class LLMError(RuntimeError):
+    def __init__(self, message: str, status_code: int | None = None, retryable: bool = False):
+        super().__init__(message)
+        self.status_code = status_code
+        self.retryable = retryable
+
+
+def _estimate_cost_usd(model: str, prompt_tokens: int, completion_tokens: int, cached_tokens: int) -> float:
+    m = (model or "").lower()
+    uncached = max(0, prompt_tokens - cached_tokens)
+    # Approximate 2026 USD per 1M tokens
+    if "deepseek-flash" in m:
+        return (uncached * 0.30 + cached_tokens * 0.006 + completion_tokens * 1.20) / 1_000_000
+    if "deepseek" in m:
+        return (uncached * 1.32 + cached_tokens * 0.044 + completion_tokens * 3.96) / 1_000_000
+    if "minimax-m4" in m:
+        return (uncached * 0.60 + cached_tokens * 0.12 + completion_tokens * 2.40) / 1_000_000
+    if "flash" in m or "mini" in m:
+        return (uncached * 0.25 + cached_tokens * 0.05 + completion_tokens * 1.00) / 1_000_000
+    return (uncached * 1.00 + cached_tokens * 0.20 + completion_tokens * 3.00) / 1_000_000
+
+
+def _classify_http_error(status_code: int, body_text: str) -> LLMError:
+    short = body_text.strip().replace("\n", " ")[:300]
+    if status_code == 401:
+        return LLMError(f"API Key 无效或未授权 (HTTP 401)：{short}", 401, retryable=False)
+    if status_code == 403:
+        return LLMError(f"权限不足或地区受限 (HTTP 403)：{short}", 403, retryable=False)
+    if status_code == 404:
+        return LLMError(f"接口路径或模型名不存在 (HTTP 404)：{short}", 404, retryable=False)
+    if status_code == 429:
+        return LLMError(f"触发限流或余额不足 (HTTP 429)：{short}", 429, retryable=True)
+    if status_code >= 500:
+        return LLMError(f"上游模型服务端异常 (HTTP {status_code})：{short}", status_code, retryable=True)
+    return LLMError(f"请求参数或模型能力不支持 (HTTP {status_code})：{short}", status_code, retryable=False)
+
+
+def _normalize_openai_endpoint(base_url: str) -> str:
+    url = base_url.strip().rstrip("/")
+    if url.endswith("/chat/completions"):
+        return url
+    return f"{url}/chat/completions"
+
+
+class LLMRouter:
+    def __init__(self, settings_mgr: SettingsManager) -> None:
+        self.settings_mgr = settings_mgr
+
+    def get_slot(self, slot_name: SlotName) -> LLMSlotConfig:
+        return getattr(self.settings_mgr.current, slot_name)
+
+    def _build_client(self, timeout_sec: float) -> httpx.AsyncClient:
+        proxy = self.settings_mgr.current.proxy_url.strip() or None
+        return httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout_sec, connect=15.0),
+            proxy=proxy,
+            follow_redirects=True,
+        )
+
+    async def complete(
+        self,
+        slot_name: SlotName,
+        messages: list[dict[str, Any]],
+        *,
+        json_mode: bool = False,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        slot_override: LLMSlotConfig | None = None,
+        retries: int = 2,
+    ) -> LLMResponse:
+        slot = slot_override or self.get_slot(slot_name)
+        if not slot.api_key.strip():
+            raise LLMError(f"模型槽位 [{slot_name}] 尚未填写 API Key，请先在设置中心配置。", retryable=False)
+
+        last_err: Exception | None = None
+        for attempt in range(retries + 1):
+            t0 = time.perf_counter()
+            try:
+                if slot.protocol == "gemini":
+                    resp = await self._call_gemini(
+                        slot, messages, json_mode=json_mode, temperature=temperature, max_tokens=max_tokens
+                    )
+                elif slot.protocol == "anthropic":
+                    resp = await self._call_anthropic(
+                        slot, messages, temperature=temperature, max_tokens=max_tokens
+                    )
+                else:
+                    resp = await self._call_openai(
+                        slot, messages, json_mode=json_mode, temperature=temperature, max_tokens=max_tokens
+                    )
+                resp.latency_ms = int((time.perf_counter() - t0) * 1000)
+                return resp
+            except LLMError as err:
+                last_err = err
+                if not err.retryable or attempt >= retries:
+                    raise
+                delay = 1.2 * (2 ** attempt)
+                logger.warning("LLM [%s] attempt %d failed (%s), retrying in %.1fs", slot_name, attempt + 1, err, delay)
+                await asyncio.sleep(delay)
+            except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError) as err:
+                last_err = LLMError(f"网络连接超时或代理异常：{err}", retryable=True)
+                if attempt >= retries:
+                    raise last_err
+                delay = 1.2 * (2 ** attempt)
+                logger.warning("LLM [%s] network error (%s), retrying in %.1fs", slot_name, err, delay)
+                await asyncio.sleep(delay)
+
+        raise last_err or LLMError("未知 LLM 调用错误")
+
+    async def complete_structured(
+        self,
+        slot_name: SlotName,
+        messages: list[dict[str, Any]],
+        schema: type[BaseModel],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        slot_override: LLMSlotConfig | None = None,
+    ) -> tuple[Any, LLMResponse]:
+        """Call LLM with JSON mode + automatic format-repair retry on schema failure."""
+        resp = await self.complete(
+            slot_name,
+            messages,
+            json_mode=True,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            slot_override=slot_override,
+        )
+        try:
+            parsed = parse_structured(resp.content, schema)
+            return parsed, resp
+        except Exception as first_err:
+            logger.warning("Structured JSON parse failed on [%s]: %s; retrying once with repair prompt", slot_name, first_err)
+            repair_messages = list(messages) + [
+                {"role": "assistant", "content": resp.content[:1200]},
+                {
+                    "role": "user",
+                    "content": (
+                        f"你刚才的输出未能通过 JSON 校验（错误：{first_err}）。"
+                        "请严格只输出合法的 JSON 对象，不要包含任何解释文字或 Markdown 标记。"
+                    ),
+                },
+            ]
+            resp2 = await self.complete(
+                slot_name,
+                repair_messages,
+                json_mode=True,
+                temperature=0.05,
+                max_tokens=max_tokens,
+                slot_override=slot_override,
+                retries=1,
+            )
+            parsed = parse_structured(resp2.content, schema)
+            # Combine usage
+            resp2.usage.prompt_tokens += resp.usage.prompt_tokens
+            resp2.usage.completion_tokens += resp.usage.completion_tokens
+            resp2.usage.cached_tokens += resp.usage.cached_tokens
+            resp2.usage.estimated_cost_usd += resp.usage.estimated_cost_usd
+            return parsed, resp2
+
+    async def stream_chat(
+        self,
+        slot_name: SlotName,
+        messages: list[dict[str, Any]],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> AsyncIterator[str]:
+        """Yield incremental text chunks for streaming copilot chat."""
+        slot = self.get_slot(slot_name)
+        if not slot.api_key.strip():
+            raise LLMError(f"模型槽位 [{slot_name}] 尚未填写 API Key，请先在设置中心配置。")
+
+        if slot.protocol != "openai":
+            # Graceful non-streaming fallback for Gemini/Anthropic protocols
+            resp = await self.complete(slot_name, messages, temperature=temperature, max_tokens=max_tokens)
+            yield resp.content
+            return
+
+        endpoint = _normalize_openai_endpoint(slot.base_url)
+        headers = {
+            "Authorization": f"Bearer {slot.api_key.strip()}",
+            "Content-Type": "application/json",
+            **slot.extra_headers,
+        }
+        payload: dict[str, Any] = {
+            "model": slot.model.strip(),
+            "messages": messages,
+            "temperature": temperature if temperature is not None else slot.temperature,
+            "max_tokens": max_tokens or slot.max_tokens,
+            "stream": True,
+        }
+        if "omni" in slot.model.lower():
+            payload["modalities"] = ["text"]
+        async with self._build_client(slot.timeout_sec) as client:
+            async with client.stream("POST", endpoint, headers=headers, json=payload) as r:
+                if r.status_code >= 400:
+                    body = await r.aread()
+                    raise _classify_http_error(r.status_code, body.decode("utf-8", errors="replace"))
+                async for line in r.aiter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    text_part = delta.get("content")
+                    if text_part:
+                        yield text_part
+
+    # ───────────────────────── Provider Implementations ─────────────────────────
+
+    async def _call_openai(
+        self,
+        slot: LLMSlotConfig,
+        messages: list[dict[str, Any]],
+        *,
+        json_mode: bool,
+        temperature: float | None,
+        max_tokens: int | None,
+    ) -> LLMResponse:
+        endpoint = _normalize_openai_endpoint(slot.base_url)
+        headers = {
+            "Authorization": f"Bearer {slot.api_key.strip()}",
+            "Content-Type": "application/json",
+            **slot.extra_headers,
+        }
+        payload: dict[str, Any] = {
+            "model": slot.model.strip(),
+            "messages": messages,
+            "temperature": temperature if temperature is not None else slot.temperature,
+            "max_tokens": max_tokens or slot.max_tokens,
+        }
+        if "omni" in slot.model.lower():
+            payload["modalities"] = ["text"]
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+
+        async with self._build_client(slot.timeout_sec) as client:
+            r = await client.post(endpoint, headers=headers, json=payload)
+            # Some providers/models (e.g. certain multimodal endpoints) reject response_format
+            if r.status_code == 400 and json_mode and "response_format" in r.text.lower():
+                payload.pop("response_format", None)
+                r = await client.post(endpoint, headers=headers, json=payload)
+
+            if r.status_code >= 400:
+                raise _classify_http_error(r.status_code, r.text)
+
+            data = r.json()
+            choices = data.get("choices") or []
+            if not choices:
+                raise LLMError(f"模型返回缺少 choices 字段：{str(data)[:240]}")
+            msg = choices[0].get("message") or {}
+            content = msg.get("content") or ""
+            if isinstance(content, list):
+                content = "".join(
+                    p.get("text", "") for p in content if isinstance(p, dict)
+                )
+            reasoning = msg.get("reasoning_content") or ""
+            usage_raw = data.get("usage") or {}
+            prompt_t = int(usage_raw.get("prompt_tokens") or 0)
+            comp_t = int(usage_raw.get("completion_tokens") or 0)
+            cached_t = int(
+                usage_raw.get("prompt_cache_hit_tokens")
+                or (usage_raw.get("prompt_tokens_details") or {}).get("cached_tokens")
+                or 0
+            )
+            usage = LLMUsage(
+                prompt_tokens=prompt_t,
+                completion_tokens=comp_t,
+                cached_tokens=cached_t,
+                estimated_cost_usd=_estimate_cost_usd(slot.model, prompt_t, comp_t, cached_t),
+            )
+            return LLMResponse(
+                content=strip_thinking_blocks(content),
+                reasoning_content=reasoning,
+                usage=usage,
+                model=slot.model,
+            )
+
+    async def _call_gemini(
+        self,
+        slot: LLMSlotConfig,
+        messages: list[dict[str, Any]],
+        *,
+        json_mode: bool,
+        temperature: float | None,
+        max_tokens: int | None,
+    ) -> LLMResponse:
+        base = slot.base_url.strip().rstrip("/") or "https://generativelanguage.googleapis.com/v1beta"
+        endpoint = f"{base}/models/{slot.model.strip()}:generateContent"
+
+        system_parts: list[dict[str, Any]] = []
+        contents: list[dict[str, Any]] = []
+
+        for m in messages:
+            role = m.get("role", "user")
+            raw_content = m.get("content", "")
+            parts = self._convert_to_gemini_parts(raw_content)
+            if role == "system":
+                system_parts.extend(parts)
+            else:
+                g_role = "model" if role == "assistant" else "user"
+                contents.append({"role": g_role, "parts": parts})
+
+        gen_cfg: dict[str, Any] = {
+            "temperature": temperature if temperature is not None else slot.temperature,
+            "maxOutputTokens": max_tokens or slot.max_tokens,
+        }
+        if json_mode:
+            gen_cfg["responseMimeType"] = "application/json"
+
+        payload: dict[str, Any] = {
+            "contents": contents,
+            "generationConfig": gen_cfg,
+        }
+        if system_parts:
+            payload["systemInstruction"] = {"parts": system_parts}
+
+        headers = {"x-goog-api-key": slot.api_key.strip(), "Content-Type": "application/json"}
+        async with self._build_client(slot.timeout_sec) as client:
+            r = await client.post(endpoint, headers=headers, json=payload)
+            if r.status_code >= 400:
+                raise _classify_http_error(r.status_code, r.text)
+            data = r.json()
+            cands = data.get("candidates") or []
+            if not cands:
+                raise LLMError(f"Gemini 返回空 candidates：{str(data)[:240]}")
+            parts_out = (cands[0].get("content") or {}).get("parts") or []
+            text = "".join(p.get("text", "") for p in parts_out if isinstance(p, dict))
+            meta = data.get("usageMetadata") or {}
+            prompt_t = int(meta.get("promptTokenCount") or 0)
+            comp_t = int(meta.get("candidatesTokenCount") or 0)
+            cached_t = int(meta.get("cachedContentTokenCount") or 0)
+            usage = LLMUsage(
+                prompt_tokens=prompt_t,
+                completion_tokens=comp_t,
+                cached_tokens=cached_t,
+                estimated_cost_usd=_estimate_cost_usd(slot.model, prompt_t, comp_t, cached_t),
+            )
+            return LLMResponse(content=strip_thinking_blocks(text), usage=usage, model=slot.model)
+
+    def _convert_to_gemini_parts(self, content: Any) -> list[dict[str, Any]]:
+        if isinstance(content, str):
+            return [{"text": content}]
+        parts: list[dict[str, Any]] = []
+        if isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype == "text":
+                    parts.append({"text": block.get("text", "")})
+                elif btype == "image_url":
+                    url = (block.get("image_url") or {}).get("url", "")
+                    if url.startswith("data:") and ";base64," in url:
+                        header, b64 = url.split(";base64,", 1)
+                        mime = header.replace("data:", "")
+                        parts.append({"inlineData": {"mimeType": mime, "data": b64}})
+                elif btype == "input_audio":
+                    audio_obj = block.get("input_audio") or {}
+                    data_val = audio_obj.get("data", "")
+                    fmt = audio_obj.get("format", "wav")
+                    mime = f"audio/{fmt}"
+                    if data_val.startswith("data:") and ";base64," in data_val:
+                        header, b64 = data_val.split(";base64,", 1)
+                        mime = header.replace("data:", "")
+                    else:
+                        b64 = data_val
+                    parts.append({"inlineData": {"mimeType": mime, "data": b64}})
+        return parts or [{"text": ""}]
+
+    async def _call_anthropic(
+        self,
+        slot: LLMSlotConfig,
+        messages: list[dict[str, Any]],
+        *,
+        temperature: float | None,
+        max_tokens: int | None,
+    ) -> LLMResponse:
+        base = slot.base_url.strip().rstrip("/") or "https://api.anthropic.com"
+        endpoint = base if base.endswith("/messages") else f"{base}/v1/messages"
+        system_chunks: list[str] = []
+        anth_msgs: list[dict[str, Any]] = []
+        for m in messages:
+            role = m.get("role", "user")
+            c = m.get("content", "")
+            if role == "system":
+                system_chunks.append(c if isinstance(c, str) else str(c))
+            else:
+                anth_msgs.append({"role": role, "content": self._convert_to_anthropic_content(c)})
+
+        payload: dict[str, Any] = {
+            "model": slot.model.strip(),
+            "max_tokens": max_tokens or slot.max_tokens,
+            "temperature": temperature if temperature is not None else slot.temperature,
+            "messages": anth_msgs,
+        }
+        if system_chunks:
+            payload["system"] = "\n\n".join(system_chunks)
+
+        headers = {
+            "x-api-key": slot.api_key.strip(),
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+            **slot.extra_headers,
+        }
+        async with self._build_client(slot.timeout_sec) as client:
+            r = await client.post(endpoint, headers=headers, json=payload)
+            if r.status_code >= 400:
+                raise _classify_http_error(r.status_code, r.text)
+            data = r.json()
+            blocks = data.get("content") or []
+            text = "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+            u = data.get("usage") or {}
+            prompt_t = int(u.get("input_tokens") or 0)
+            comp_t = int(u.get("output_tokens") or 0)
+            cached_t = int(u.get("cache_read_input_tokens") or 0)
+            usage = LLMUsage(
+                prompt_tokens=prompt_t,
+                completion_tokens=comp_t,
+                cached_tokens=cached_t,
+                estimated_cost_usd=_estimate_cost_usd(slot.model, prompt_t, comp_t, cached_t),
+            )
+            return LLMResponse(content=strip_thinking_blocks(text), usage=usage, model=slot.model)
+
+    def _convert_to_anthropic_content(self, content: Any) -> Any:
+        if isinstance(content, str):
+            return content
+        blocks: list[dict[str, Any]] = []
+        for b in content:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "text":
+                blocks.append({"type": "text", "text": b.get("text", "")})
+            elif b.get("type") == "image_url":
+                url = (b.get("image_url") or {}).get("url", "")
+                if url.startswith("data:") and ";base64," in url:
+                    header, b64 = url.split(";base64,", 1)
+                    mime = header.replace("data:", "")
+                    blocks.append(
+                        {
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": mime, "data": b64},
+                        }
+                    )
+        return blocks or ""
+
+    # ───────────────────────── Connectivity Test ─────────────────────────
+
+    async def test_slot(self, slot_name: SlotName, slot_override: LLMSlotConfig | None = None) -> dict[str, Any]:
+        """Run a fast, concrete connectivity & capability probe for a given slot."""
+        slot = slot_override or self.get_slot(slot_name)
+        t0 = time.perf_counter()
+        try:
+            if slot_name == "llm_vision":
+                # 1x1 tiny PNG probe
+                tiny_png = (
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"
+                    "+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+                )
+                messages: list[dict[str, Any]] = [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Reply with OK if you can see this image."},
+                            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{tiny_png}"}},
+                        ],
+                    }
+                ]
+            elif slot_name == "llm_audio":
+                # 0.3s silent 16kHz WAV probe
+                buf = io.BytesIO()
+                with wave.open(buf, "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(16000)
+                    wf.writeframes(b"\x00\x00" * 4800)
+                b64_wav = base64.b64encode(buf.getvalue()).decode("ascii")
+                messages = [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Reply with OK if you received this audio clip."},
+                            {
+                                "type": "input_audio",
+                                "input_audio": {
+                                    "data": f"data:audio/wav;base64,{b64_wav}",
+                                    "format": "wav",
+                                },
+                            },
+                        ],
+                    }
+                ]
+            else:
+                messages = [
+                    {"role": "system", "content": "Return strict json: {\"status\": \"ok\"}"},
+                    {"role": "user", "content": "ping json"},
+                ]
+
+            resp = await self.complete(
+                slot_name,
+                messages,
+                json_mode=(slot_name in ("llm_refine", "llm_advisor")),
+                max_tokens=512,
+                slot_override=slot,
+                retries=0,
+            )
+            ms = int((time.perf_counter() - t0) * 1000)
+            return {
+                "ok": True,
+                "latency_ms": ms,
+                "model": slot.model,
+                "preview": resp.content[:120],
+                "message": f"连通成功（{ms}ms，模型：{slot.model}）",
+            }
+        except Exception as exc:
+            ms = int((time.perf_counter() - t0) * 1000)
+            return {
+                "ok": False,
+                "latency_ms": ms,
+                "model": slot.model,
+                "message": str(exc),
+            }
