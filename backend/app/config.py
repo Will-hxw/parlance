@@ -60,11 +60,11 @@ LLM_PROVIDER_PRESETS: list[dict[str, Any]] = [
         "id": "minimax",
         "name": "MiniMax",
         "protocol": "openai",
-        "base_url": "https://api.minimax.io/v1",
+        "base_url": "https://api.minimaxi.com/v1",
         "models": ["MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3"],
         "supports_vision": True,
         "supports_audio": False,
-        "note": "MiniMax-M4 旗舰多模态 1M 上下文",
+        "note": "MiniMax-M4 全能旗舰（high思考 + 1M上下文 + 原生读图 + 极低AI味）",
     },
     {
         "id": "kimi",
@@ -253,21 +253,21 @@ class AppSettings(BaseModel):
     stt: STTConfig = Field(default_factory=STTConfig)
     llm_refine: LLMSlotConfig = Field(
         default_factory=lambda: LLMSlotConfig(
-            provider="deepseek",
+            provider="minimax",
             protocol="openai",
-            base_url="https://api.deepseek.com",
-            model="deepseek-flash",
-            temperature=0.15,
+            base_url="https://api.minimaxi.com/v1",
+            model="MiniMax-M4",
+            temperature=0.2,
             timeout_sec=60.0,
             max_tokens=4096,
         )
     )
     llm_advisor: LLMSlotConfig = Field(
         default_factory=lambda: LLMSlotConfig(
-            provider="deepseek",
+            provider="minimax",
             protocol="openai",
-            base_url="https://api.deepseek.com",
-            model="deepseek-v4-pro",
+            base_url="https://api.minimaxi.com/v1",
+            model="MiniMax-M4",
             temperature=0.35,
             timeout_sec=120.0,
             max_tokens=6144,
@@ -275,10 +275,10 @@ class AppSettings(BaseModel):
     )
     llm_vision: LLMSlotConfig = Field(
         default_factory=lambda: LLMSlotConfig(
-            provider="deepseek",
+            provider="minimax",
             protocol="openai",
-            base_url="https://api.deepseek.com",
-            model="deepseek-flash",
+            base_url="https://api.minimaxi.com/v1",
+            model="MiniMax-M4",
             temperature=0.25,
             timeout_sec=90.0,
             max_tokens=6144,

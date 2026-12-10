@@ -8,9 +8,9 @@ import { SelectPicker } from './SelectPicker';
 type SlotKey = 'llm_refine' | 'llm_advisor' | 'llm_vision' | 'llm_audio';
 
 const SLOT_META: { key: SlotKey; title: string; hint: string }[] = [
-  { key: 'llm_refine', title: '1. 纠偏意译', hint: '左列时间线 · 推荐 deepseek-flash' },
-  { key: 'llm_advisor', title: '2. 参谋复盘', hint: '中列参谋脉络复盘 · 推荐 deepseek-v4-pro' },
-  { key: 'llm_vision', title: '3. 对话与看图', hint: '右列对话与贴图 · 推荐 deepseek-flash（原生看图）' },
+  { key: 'llm_refine', title: '1. 纠偏意译', hint: '左列时间线 · 推荐 MiniMax-M4 / deepseek-flash' },
+  { key: 'llm_advisor', title: '2. 参谋复盘', hint: '中列参谋脉络复盘 · 推荐 MiniMax-M4' },
+  { key: 'llm_vision', title: '3. 对话与看图', hint: '右列对话与贴图 · 推荐 MiniMax-M4 / deepseek-flash' },
   { key: 'llm_audio', title: '4. 原声重听', hint: '单句 WAV 复核 · 推荐 qwen3.5-omni-plus' },
 ];
 

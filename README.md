@@ -64,25 +64,25 @@ pnpm build
     "async_model": "stt-async-v6"
   },
   "llm_refine": {
-    "provider": "deepseek",
+    "provider": "minimax",
     "protocol": "openai",
-    "base_url": "https://api.deepseek.com",
+    "base_url": "https://api.minimaxi.com/v1",
     "api_key": "YOUR_API_KEY",
-    "model": "deepseek-flash"
+    "model": "MiniMax-M4"
   },
   "llm_advisor": {
-    "provider": "deepseek",
+    "provider": "minimax",
     "protocol": "openai",
-    "base_url": "https://api.deepseek.com",
+    "base_url": "https://api.minimaxi.com/v1",
     "api_key": "YOUR_API_KEY",
-    "model": "deepseek-v4-pro"
+    "model": "MiniMax-M4"
   },
   "llm_vision": {
-    "provider": "deepseek",
+    "provider": "minimax",
     "protocol": "openai",
-    "base_url": "https://api.deepseek.com",
+    "base_url": "https://api.minimaxi.com/v1",
     "api_key": "YOUR_API_KEY",
-    "model": "deepseek-flash"
+    "model": "MiniMax-M4"
   },
   "llm_audio": {
     "provider": "dashscope_qwen",

@@ -66,6 +66,8 @@ def _classify_http_error(status_code: int, body_text: str) -> LLMError:
     short = body_text.strip().replace("\n", " ")[:300]
     if status_code == 401:
         return LLMError(f"API Key 无效或未授权 (HTTP 401)：{short}", 401, retryable=False)
+    if status_code == 402:
+        return LLMError(f"账号余额不足或欠费，请充值后重试 (HTTP 402)：{short}", 402, retryable=False)
     if status_code == 403:
         return LLMError(f"权限不足或地区受限 (HTTP 403)：{short}", 403, retryable=False)
     if status_code == 404:
@@ -207,7 +209,7 @@ class LLMRouter:
             resp2.usage.estimated_cost_usd += resp.usage.estimated_cost_usd
             return parsed, resp2
 
-    def _apply_deepseek_thinking_policy(
+    def _apply_thinking_policy(
         self,
         payload: dict[str, Any],
         slot: LLMSlotConfig,
@@ -216,19 +218,33 @@ class LLMRouter:
         fast_ping: bool = False,
     ) -> None:
         """
-        Enable high-effort reasoning on all DeepSeek official slots for maximum quality,
-        except lightweight connectivity pings (test_slot).
+        Enable high-effort reasoning on MiniMax-M4 and DeepSeek official slots,
+        while keeping lightweight connectivity pings fast and respecting provider constraints.
         """
-        if "deepseek" not in slot.model.lower() or "deepseek.com" not in slot.base_url.lower():
+        m_low = slot.model.lower()
+        b_low = slot.base_url.lower()
+        is_minimax = "minimax" in m_low or "minimaxi.com" in b_low or "minimax.io" in b_low
+        is_deepseek = "deepseek" in m_low and "deepseek.com" in b_low
+
+        if is_minimax:
+            # MiniMax requires temperature strictly within (0.0, 1.0]
+            temp = float(payload.get("temperature") or 0.2)
+            payload["temperature"] = max(0.01, min(1.0, temp))
+            if not fast_ping and ("m4" in m_low or "m3" in m_low or "m2.7" in m_low):
+                payload["reasoning_effort"] = "high"
+                min_tokens = 4096 if slot_name == "llm_refine" else 6144
+                if int(payload.get("max_tokens") or 0) < min_tokens:
+                    payload["max_tokens"] = min_tokens
             return
-        if fast_ping:
-            payload["thinking"] = {"type": "disabled"}
-            return
-        payload["reasoning_effort"] = "high"
-        # Ensure generous token headroom so high-effort reasoning never truncates the final output
-        min_tokens = 4096 if slot_name == "llm_refine" else 6144
-        if int(payload.get("max_tokens") or 0) < min_tokens:
-            payload["max_tokens"] = min_tokens
+
+        if is_deepseek:
+            if fast_ping:
+                payload["thinking"] = {"type": "disabled"}
+                return
+            payload["reasoning_effort"] = "high"
+            min_tokens = 4096 if slot_name == "llm_refine" else 6144
+            if int(payload.get("max_tokens") or 0) < min_tokens:
+                payload["max_tokens"] = min_tokens
 
     async def stream_chat_events(
         self,
@@ -263,7 +279,7 @@ class LLMRouter:
         }
         if "omni" in slot.model.lower():
             payload["modalities"] = ["text"]
-        self._apply_deepseek_thinking_policy(payload, slot, slot_name)
+        self._apply_thinking_policy(payload, slot, slot_name)
 
         async def _consume(resp_obj: httpx.Response) -> AsyncIterator[tuple[str, str]]:
             async for line in resp_obj.aiter_lines():
@@ -351,7 +367,7 @@ class LLMRouter:
         }
         if "omni" in slot.model.lower():
             payload["modalities"] = ["text"]
-        self._apply_deepseek_thinking_policy(payload, slot, slot_name, fast_ping=fast_ping)
+        self._apply_thinking_policy(payload, slot, slot_name, fast_ping=fast_ping)
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
 

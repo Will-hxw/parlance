@@ -86,7 +86,7 @@ export const ChatColumn: React.FC = () => {
   const activeModel =
     (settings?.llm_vision?.has_api_key || settings?.llm_vision?.api_key
       ? settings?.llm_vision?.model
-      : settings?.llm_advisor?.model) || 'deepseek-flash';
+      : settings?.llm_advisor?.model) || 'MiniMax-M4';
 
   const uploadImageFile = async (file: File) => {
     setUploadingImage(true);
