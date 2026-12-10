@@ -15,6 +15,7 @@ import websockets
 from app.stt.base import (
     AsyncBatchSTTProvider,
     BatchUtteranceResult,
+    FatalSTTError,
     STTEvent,
     STTProvider,
     STTSessionConfig,
@@ -65,7 +66,7 @@ class SonioxRealtimeProvider(STTProvider):
         self._connected_evt.clear()
         self._runner_task = asyncio.create_task(self._connection_supervisor(), name=f"soniox-{config.channel}")
 
-    async def send_audio(self, pcm16_bytes: bytes, timeline_ms: int = 0) -> None:
+    def enqueue_audio(self, pcm16_bytes: bytes, timeline_ms: int = 0) -> None:
         if self._closed or not pcm16_bytes:
             return
         self._last_timeline_ms = timeline_ms
@@ -74,9 +75,15 @@ class SonioxRealtimeProvider(STTProvider):
         except asyncio.QueueFull:
             try:
                 self._audio_queue.get_nowait()
-                self._audio_queue.put_nowait(pcm16_bytes)
             except asyncio.QueueEmpty:
                 pass
+            try:
+                self._audio_queue.put_nowait(pcm16_bytes)
+            except asyncio.QueueFull:
+                pass
+
+    async def send_audio(self, pcm16_bytes: bytes, timeline_ms: int = 0) -> None:
+        self.enqueue_audio(pcm16_bytes, timeline_ms=timeline_ms)
 
     async def send_keepalive(self) -> None:
         if not self._closed:
@@ -92,23 +99,41 @@ class SonioxRealtimeProvider(STTProvider):
             except asyncio.QueueFull:
                 pass
 
+    def _drain_audio_queue(self) -> None:
+        while True:
+            try:
+                self._audio_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
     async def close(self) -> None:
         self._closed = True
         try:
             self._audio_queue.put_nowait(None)
         except asyncio.QueueFull:
-            pass
+            self._drain_audio_queue()
+            try:
+                self._audio_queue.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
+        if self._runner_task:
+            try:
+                await asyncio.wait_for(asyncio.shield(self._runner_task), timeout=0.45)
+            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                pass
+            if not self._runner_task.done():
+                self._runner_task.cancel()
+                try:
+                    await self._runner_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            self._runner_task = None
         if self._ws is not None:
             try:
                 await self._ws.close()
             except Exception:
                 pass
-        if self._runner_task:
-            self._runner_task.cancel()
-            try:
-                await self._runner_task
-            except (asyncio.CancelledError, Exception):
-                pass
+            self._ws = None
         await self._event_queue.put(None)
 
     async def events(self) -> AsyncIterator[STTEvent]:
@@ -142,6 +167,8 @@ class SonioxRealtimeProvider(STTProvider):
 
                 async with websockets.connect(ws_url, **connect_kwargs) as ws:
                     self._ws = ws
+                    # Flush stale buffered PCM from before disconnect so timeline alignment stays accurate
+                    self._drain_audio_queue()
                     self._session_timeline_base_ms = self._last_timeline_ms
                     init_payload: dict[str, Any] = {
                         "api_key": cfg.api_key.strip(),
@@ -168,26 +195,38 @@ class SonioxRealtimeProvider(STTProvider):
 
                     sender = asyncio.create_task(self._send_loop(ws))
                     receiver = asyncio.create_task(self._recv_loop(ws, cfg.channel))
-
-                    done, pending = await asyncio.wait(
-                        {sender, receiver},
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for task in pending:
-                        task.cancel()
-                        try:
-                            await task
-                        except (asyncio.CancelledError, Exception):
-                            pass
-                    for task in done:
-                        exc = task.exception()
-                        if exc and not isinstance(exc, asyncio.CancelledError):
-                            raise exc
+                    try:
+                        done, pending = await asyncio.wait(
+                            {sender, receiver},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for task in pending:
+                            task.cancel()
+                        await asyncio.gather(*pending, return_exceptions=True)
+                        for task in done:
+                            if not task.cancelled():
+                                exc = task.exception()
+                                if exc and not isinstance(exc, asyncio.CancelledError):
+                                    raise exc
+                    finally:
+                        for task in (sender, receiver):
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(sender, receiver, return_exceptions=True)
 
             except asyncio.CancelledError:
                 break
+            except FatalSTTError as exc:
+                logger.error("Soniox [%s] fatal error (stopping reconnect): %s", cfg.channel, exc)
+                break
             except Exception as exc:
                 if self._closed:
+                    break
+                status_code = getattr(getattr(exc, "response", None), "status_code", None)
+                if status_code in (400, 401, 402, 403, 404):
+                    await self._event_queue.put(
+                        STTEvent(kind="error", channel=cfg.channel, message=f"Soniox 鉴权或配额错误 (HTTP {status_code})：{str(exc)[:140]}")
+                    )
                     break
                 logger.warning("Soniox [%s] disconnected: %s; retrying in %.1fs", cfg.channel, exc, backoff)
                 await self._event_queue.put(
@@ -210,21 +249,28 @@ class SonioxRealtimeProvider(STTProvider):
 
     async def _send_loop(self, ws: Any) -> None:
         """Send queued PCM/control frames; emit keepalive every 5s during silence (Soniox idle timeout is 20s)."""
-        while not self._closed:
-            try:
-                item = await asyncio.wait_for(self._audio_queue.get(), timeout=5.0)
-            except asyncio.TimeoutError:
-                await ws.send(json.dumps({"type": "keepalive"}))
-                continue
-            if item is None:
+        try:
+            while not self._closed:
                 try:
-                    await ws.send(b"")  # graceful EOF signal
-                except Exception:
-                    pass
+                    item = await asyncio.wait_for(self._audio_queue.get(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    await ws.send(json.dumps({"type": "keepalive"}))
+                    continue
+                if item is None:
+                    try:
+                        await ws.send(b"")  # graceful EOF signal
+                    except Exception:
+                        pass
+                    return
+                if isinstance(item, bytes):
+                    self.audio_bytes_sent += len(item)
+                await ws.send(item)
+        except websockets.exceptions.ConnectionClosedOK:
+            return
+        except websockets.exceptions.ConnectionClosed:
+            if self._closed:
                 return
-            if isinstance(item, bytes):
-                self.audio_bytes_sent += len(item)
-            await ws.send(item)
+            raise
 
     async def _recv_loop(self, ws: Any, channel: str) -> None:
         async for raw_msg in ws:
@@ -245,6 +291,8 @@ class SonioxRealtimeProvider(STTProvider):
                 await self._event_queue.put(
                     STTEvent(kind="error", channel=channel, message=f"Soniox 错误：{err_msg}")
                 )
+                if err_code in (400, 401, 402, 403, 404):
+                    raise FatalSTTError(f"({err_code}) {err_msg}")
                 raise RuntimeError(err_msg)
 
             raw_tokens = payload.get("tokens") or []
@@ -271,6 +319,7 @@ class SonioxRealtimeProvider(STTProvider):
                         start_ms=start_ms,
                         end_ms=end_ms,
                         confidence=float(tk.get("confidence") or 1.0),
+                        is_subword=True,
                     )
                 )
 

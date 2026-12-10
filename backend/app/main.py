@@ -36,7 +36,7 @@ def create_app() -> FastAPI:
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -58,16 +58,14 @@ def create_app() -> FastAPI:
         if assets_dir.exists():
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
+        dist_root = FRONTEND_DIST_DIR.resolve()
+
         @app.get("/{full_path:path}")
         def serve_spa(full_path: str):
-            candidate = (FRONTEND_DIST_DIR / full_path).resolve()
-            if (
-                full_path
-                and str(candidate).startswith(str(FRONTEND_DIST_DIR.resolve()))
-                and candidate.is_file()
-            ):
+            candidate = (dist_root / full_path).resolve()
+            if full_path and candidate.is_relative_to(dist_root) and candidate.is_file():
                 return FileResponse(candidate)
-            return FileResponse(FRONTEND_DIST_DIR / "index.html")
+            return FileResponse(dist_root / "index.html")
 
     return app
 

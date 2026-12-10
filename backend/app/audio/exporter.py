@@ -1,11 +1,12 @@
-"""Full-meeting dual-track WAV mixer & MP3 exporter."""
+"""Full-meeting dual-track WAV mixer & MP3 exporter (two-pass low-memory streaming)."""
 
 from __future__ import annotations
 
-import io
 import logging
+import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import wave
 from pathlib import Path
@@ -17,16 +18,15 @@ from app.db.repository import MeetingRepository
 
 logger = logging.getLogger("meeting_ai.audio.exporter")
 
-MAX_EXPORT_SECONDS = 6 * 3600  # Safety cap: 6 hours (~690MB float32 peak)
+MAX_EXPORT_SECONDS = 6 * 3600  # Safety cap: 6 hours
+_WRITE_CHUNK_SAMPLES = SAMPLE_RATE * 60  # Stream 60s chunks to WAV to curb peak RAM
 
 
-def _find_ffmpeg() -> str | None:
+def find_ffmpeg() -> str | None:
+    """Locate ffmpeg on PATH or alongside the frozen portable executable."""
     found = shutil.which("ffmpeg")
     if found:
         return found
-    # Also check alongside frozen executable if portable user placed ffmpeg.exe next to Parlance.exe
-    import sys
-
     if getattr(sys, "frozen", False):
         local = Path(sys.executable).resolve().parent / "ffmpeg.exe"
         if local.is_file():
@@ -34,69 +34,87 @@ def _find_ffmpeg() -> str | None:
     return None
 
 
-def _build_mixed_wav_bytes(repo: MeetingRepository, meeting_id: str) -> bytes | None:
+def _subprocess_no_window_kwargs() -> dict:
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+    return {}
+
+
+def _write_mixed_wav_file(repo: MeetingRepository, meeting_id: str, out_wav: Path) -> bool:
     """
-    Mix all recorded audio tracks (mic + system) aligned by timeline_start_ms
-    into a single clean 16kHz 16-bit Mono WAV. Returns None if no audio exists.
+    Two-pass low-memory mixer:
+    Pass 1 computes exact total timeline length from file sizes only.
+    Pass 2 accumulates one segment at a time into the single mix buffer, then streams to WAV.
     """
     segments = repo.list_audio_segments(meeting_id)
     if not segments:
-        return None
+        return False
 
-    loaded: list[tuple[str, int, np.ndarray]] = []
+    cap_samples = MAX_EXPORT_SECONDS * SAMPLE_RATE
+    valid_meta: list[tuple[Path, int, int]] = []
     max_end_sample = 0
 
     for seg in segments:
         wav_path = Path(seg["file_path"])
-        if not wav_path.exists():
+        if not wav_path.is_file():
             continue
         file_size = wav_path.stat().st_size
         if file_size <= 44:
             continue
+        num_samples = (file_size - 44) // SAMPLE_WIDTH
+        if num_samples <= 0:
+            continue
+        start_ms = max(0, int(seg.get("timeline_start_ms") or 0))
+        start_sample = int(start_ms * SAMPLE_RATE // 1000)
+        if start_sample >= cap_samples:
+            continue
+        usable_samples = min(num_samples, cap_samples - start_sample)
+        valid_meta.append((wav_path, start_sample, usable_samples))
+        end_sample = start_sample + usable_samples
+        if end_sample > max_end_sample:
+            max_end_sample = end_sample
+
+    if not valid_meta or max_end_sample <= 0:
+        return False
+
+    mix = np.zeros(max_end_sample, dtype=np.float32)
+    any_loaded = False
+
+    for wav_path, start_sample, usable_samples in valid_meta:
         try:
             with open(wav_path, "rb") as fp:
                 fp.seek(44)
-                raw = fp.read()
-            usable = (len(raw) // 2) * 2
-            if usable <= 0:
+                raw = fp.read(usable_samples * SAMPLE_WIDTH)
+            n = len(raw) // SAMPLE_WIDTH
+            if n <= 0:
                 continue
-            samples = np.frombuffer(raw[:usable], dtype=np.int16).astype(np.float32) / 32768.0
-            start_ms = max(0, int(seg.get("timeline_start_ms") or 0))
-            start_sample = int(start_ms * SAMPLE_RATE // 1000)
-            end_sample = start_sample + samples.size
-            if end_sample > MAX_EXPORT_SECONDS * SAMPLE_RATE:
-                samples = samples[: max(0, MAX_EXPORT_SECONDS * SAMPLE_RATE - start_sample)]
-                end_sample = start_sample + samples.size
-            if samples.size == 0:
-                continue
-            loaded.append((str(seg.get("channel") or "system"), start_sample, samples))
-            if end_sample > max_end_sample:
-                max_end_sample = end_sample
+            samples = np.frombuffer(raw[: n * SAMPLE_WIDTH], dtype=np.int16).astype(np.float32) / 32768.0
+            mix[start_sample : start_sample + n] += samples
+            any_loaded = True
+            del samples, raw
         except Exception as exc:
             logger.warning("Skipping unreadable audio segment %s: %s", wav_path, exc)
 
-    if not loaded or max_end_sample <= 0:
-        return None
+    if not any_loaded:
+        return False
 
-    mix = np.zeros(max_end_sample, dtype=np.float32)
-    channels_seen: set[str] = set()
-    for ch, start_sample, samples in loaded:
-        channels_seen.add(ch)
-        mix[start_sample : start_sample + samples.size] += samples
-
-    # Gentle soft-limiting if dual tracks overlap and peak exceeds 0.98
     peak = float(np.max(np.abs(mix))) if mix.size else 0.0
     if peak > 0.98:
-        mix = np.tanh(mix / max(1.0, peak * 0.92)) * 0.96
+        scale = max(1.0, peak * 0.92)
+        np.divide(mix, scale, out=mix)
+        np.tanh(mix, out=mix)
+        mix *= 0.96
 
-    pcm16 = (np.clip(mix, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as wf:
+    with wave.open(str(out_wav), "wb") as wf:
         wf.setnchannels(CHANNELS)
         wf.setsampwidth(SAMPLE_WIDTH)
         wf.setframerate(SAMPLE_RATE)
-        wf.writeframes(pcm16)
-    return buf.getvalue()
+        for off in range(0, mix.size, _WRITE_CHUNK_SAMPLES):
+            sl = mix[off : off + _WRITE_CHUNK_SAMPLES]
+            pcm16 = (np.clip(sl, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+            wf.writeframes(pcm16)
+
+    return out_wav.is_file() and out_wav.stat().st_size > 44
 
 
 def export_meeting_audio(
@@ -106,22 +124,20 @@ def export_meeting_audio(
     Export full mixed meeting recording.
     Returns (audio_bytes, extension_without_dot, media_type) or None if no recording exists.
     """
-    wav_bytes = _build_mixed_wav_bytes(repo, meeting_id)
-    if not wav_bytes:
-        return None
-
-    if not prefer_mp3:
-        return wav_bytes, "wav", "audio/wav"
-
-    ffmpeg_bin = _find_ffmpeg()
-    if not ffmpeg_bin:
-        logger.warning("ffmpeg not found; falling back to lossless WAV export")
-        return wav_bytes, "wav", "audio/wav"
-
     with tempfile.TemporaryDirectory() as td:
         in_wav = Path(td) / "mix.wav"
+        if not _write_mixed_wav_file(repo, meeting_id, in_wav):
+            return None
+
+        if not prefer_mp3:
+            return in_wav.read_bytes(), "wav", "audio/wav"
+
+        ffmpeg_bin = find_ffmpeg()
+        if not ffmpeg_bin:
+            logger.warning("ffmpeg not found; falling back to lossless WAV export")
+            return in_wav.read_bytes(), "wav", "audio/wav"
+
         out_mp3 = Path(td) / "mix.mp3"
-        in_wav.write_bytes(wav_bytes)
         cmd = [
             ffmpeg_bin,
             "-y",
@@ -136,10 +152,17 @@ def export_meeting_audio(
             str(out_mp3),
         ]
         try:
-            subprocess.run(cmd, check=True, timeout=180)
+            subprocess.run(
+                cmd,
+                check=True,
+                timeout=180,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                **_subprocess_no_window_kwargs(),
+            )
             if out_mp3.exists() and out_mp3.stat().st_size > 0:
                 return out_mp3.read_bytes(), "mp3", "audio/mpeg"
         except Exception as exc:
             logger.warning("MP3 encode failed (%s), falling back to WAV", exc)
 
-    return wav_bytes, "wav", "audio/wav"
+        return in_wav.read_bytes(), "wav", "audio/wav"

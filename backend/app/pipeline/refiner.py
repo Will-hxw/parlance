@@ -38,8 +38,7 @@ class RefinementQueue:
         self._queue: asyncio.Queue[tuple[str, str, dict | None]] = asyncio.Queue()
         self._workers: list[asyncio.Task] = []
         self._running = False
-        self.cache_hit_tokens_total = 0
-        self.prompt_tokens_total = 0
+        self._cache_stats: dict[str, tuple[int, int]] = {}  # meeting_id -> (prompt_total, cached_total)
 
     def start(self) -> None:
         if self._running:
@@ -122,27 +121,33 @@ class RefinementQueue:
             parsed, resp = await self.llm_router.complete_structured(
                 "llm_refine", messages, RefineOutputSchema
             )
-            self.prompt_tokens_total += resp.usage.prompt_tokens
-            self.cache_hit_tokens_total += resp.usage.cached_tokens
+            prev_p, prev_c = self._cache_stats.get(meeting_id, (0, 0))
+            p_tot = prev_p + resp.usage.prompt_tokens
+            c_tot = prev_c + resp.usage.cached_tokens
+            self._cache_stats[meeting_id] = (p_tot, c_tot)
 
             total_cost = self.repo.add_meeting_cost(meeting_id, resp.usage.estimated_cost_usd)
-            updated = self.repo.update_utterance(
-                utterance_id,
-                language=parsed.language,
-                corrected_text=parsed.corrected_original.strip(),
-                has_correction=parsed.has_correction,
-                correction_reason=parsed.correction_reason.strip() if parsed.has_correction else "",
-                semantic_translation=parsed.semantic_translation.strip(),
-                status="refined",
-                error_message="",
-            )
+
+            # Never overwrite manual edits made by the user while Stage-2 was in flight
+            latest_utt = self.repo.get_utterance(utterance_id)
+            if not latest_utt:
+                return None
+            if latest_utt.get("user_edited"):
+                updated = self.repo.update_utterance(utterance_id, status="refined", error_message="")
+            else:
+                updated = self.repo.update_utterance(
+                    utterance_id,
+                    language=parsed.language,
+                    corrected_text=parsed.corrected_original.strip(),
+                    has_correction=parsed.has_correction,
+                    correction_reason=parsed.correction_reason.strip() if parsed.has_correction else "",
+                    semantic_translation=parsed.semantic_translation.strip(),
+                    status="refined",
+                    error_message="",
+                )
             if updated:
                 await self.broadcast(meeting_id, {"type": "utterance_updated", "utterance": updated})
-            cache_rate = (
-                round(100.0 * self.cache_hit_tokens_total / self.prompt_tokens_total, 1)
-                if self.prompt_tokens_total > 0
-                else 0.0
-            )
+            cache_rate = round(100.0 * c_tot / p_tot, 1) if p_tot > 0 else 0.0
             await self.broadcast(
                 meeting_id,
                 {

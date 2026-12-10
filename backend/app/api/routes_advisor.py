@@ -4,16 +4,25 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Response
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
+from starlette.background import BackgroundTask
 
 from app.audio.exporter import export_meeting_audio
+from app.config import UPLOADS_DIR
 from app.deps import get_container
 
 router = APIRouter(prefix="/api", tags=["advisor"])
+
+
+def _safe_export_title(title: str) -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f\r\n]', "_", (title or "meeting").strip())
+    return cleaned[:48] or "meeting"
 
 
 class TriggerAdvisorReq(BaseModel):
@@ -65,12 +74,20 @@ async def api_stream_chat(meeting_id: str, req: ChatReq):
     if not req.content.strip() and not req.image_path:
         raise HTTPException(status_code=400, detail="消息内容不能为空")
 
+    clean_image_path = ""
+    if req.image_path and req.image_path.strip():
+        uploads_root = UPLOADS_DIR.resolve()
+        candidate = Path(req.image_path).resolve()
+        if not candidate.is_relative_to(uploads_root) or not candidate.is_file():
+            raise HTTPException(status_code=400, detail="图片路径无效")
+        clean_image_path = str(candidate)
+
     async def event_gen():
         try:
             async for evt in c.session_mgr.advisor.stream_copilot_chat(
                 meeting_id,
                 req.content.strip() or "请帮我解读这张截图并结合当前会议给出 2 个高质量英文追问。",
-                image_path=req.image_path,
+                image_path=clean_image_path,
                 quoted_utterance_id=req.quoted_utterance_id,
             ):
                 yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
@@ -114,7 +131,7 @@ def api_export_meeting(meeting_id: str, format: str = "md"):
     m = c.repo.get_meeting(meeting_id)
     if not m:
         raise HTTPException(status_code=404, detail="会议不存在")
-    safe_title = (m["title"] or "meeting").replace("/", "_").replace("\\", "_")[:48]
+    safe_title = _safe_export_title(m["title"])
     if format.lower() == "json":
         content = c.session_mgr.reviewer.export_json(meeting_id)
         filename = quote(f"{safe_title}.json")
@@ -142,7 +159,7 @@ async def api_export_meeting_audio(meeting_id: str):
     if not res:
         raise HTTPException(status_code=404, detail="本场会议暂无可导出的本地录音")
     audio_bytes, ext, media_type = res
-    safe_title = (m["title"] or "meeting").replace("/", "_").replace("\\", "_")[:48]
+    safe_title = _safe_export_title(m["title"])
     filename = quote(f"{safe_title}_完整录音.{ext}")
     return Response(
         content=audio_bytes,
@@ -160,14 +177,15 @@ async def api_export_meeting_archive(meeting_id: str, regenerate_summary: bool =
     try:
         if regenerate_summary:
             await c.session_mgr.reviewer.generate_review(meeting_id)
-        zip_bytes, zip_name = await c.session_mgr.reviewer.export_archive_zip(
+        zip_path, zip_name = await c.session_mgr.reviewer.export_archive_zip_file(
             meeting_id, ensure_ai_summary=True
         )
         encoded = quote(zip_name)
-        return Response(
-            content=zip_bytes,
+        return FileResponse(
+            path=zip_path,
             media_type="application/zip",
             headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded}"},
+            background=BackgroundTask(lambda p=zip_path: p.unlink(missing_ok=True)),
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"打包导出失败：{exc}")

@@ -193,38 +193,42 @@ class MeetingRepository:
         default_name: str | None = None,
         default_role: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
-        existing = self.db.query_one(
-            """
-            SELECT * FROM speakers
-            WHERE meeting_id = ? AND channel = ? AND raw_label = ?
-            """,
-            (meeting_id, channel, raw_label),
-        )
-        if existing:
-            return existing, False
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM speakers
+                WHERE meeting_id = ? AND channel = ? AND raw_label = ?
+                """,
+                (meeting_id, channel, raw_label),
+            ).fetchone()
+            if row:
+                return dict(row), False
 
-        existing_all = self.list_speakers(meeting_id)
-        idx = len(existing_all)
-        if channel == "mic" and raw_label == "mic_local":
-            name = default_name or "我"
-            role = default_role or "self"
-            color = "terracotta"
-        else:
-            name = default_name or f"Speaker {raw_label}"
-            role = default_role or ("expert" if channel == "system" else "other")
-            color = SPEAKER_COLOR_PALETTE[(idx + 1) % len(SPEAKER_COLOR_PALETTE)]
+            count_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM speakers WHERE meeting_id = ?",
+                (meeting_id,),
+            ).fetchone()
+            idx = int(count_row["cnt"]) if count_row else 0
+            if channel == "mic" and raw_label == "mic_local":
+                name = default_name or "我"
+                role = default_role or "self"
+                color = "terracotta"
+            else:
+                name = default_name or f"Speaker {raw_label}"
+                role = default_role or ("expert" if channel == "system" else "other")
+                color = SPEAKER_COLOR_PALETTE[(idx + 1) % len(SPEAKER_COLOR_PALETTE)]
 
-        sid = _new_id()
-        now = _utc_now()
-        self.db.execute(
-            """
-            INSERT INTO speakers (id, meeting_id, channel, raw_label, display_name, role, color_token, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (sid, meeting_id, channel, raw_label, name, role, color, now),
-        )
-        created = self.db.query_one("SELECT * FROM speakers WHERE id = ?", (sid,))
-        return created, True  # type: ignore[return-value]
+            sid = _new_id()
+            now = _utc_now()
+            conn.execute(
+                """
+                INSERT INTO speakers (id, meeting_id, channel, raw_label, display_name, role, color_token, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (sid, meeting_id, channel, raw_label, name, role, color, now),
+            )
+            created = conn.execute("SELECT * FROM speakers WHERE id = ?", (sid,)).fetchone()
+            return dict(created), True  # type: ignore[arg-type]
 
     def list_speakers(self, meeting_id: str) -> list[dict[str, Any]]:
         return self.db.query_all(
@@ -684,6 +688,26 @@ class MeetingRepository:
 
     # ───────────────────────── Glossary ─────────────────────────
 
+    def get_doc(self, doc_id: str) -> dict[str, Any] | None:
+        return self.db.query_one("SELECT * FROM context_docs WHERE id = ?", (doc_id,))
+
+    def get_max_audio_end_ms(self, meeting_id: str) -> int:
+        from pathlib import Path
+
+        max_end = 0
+        for seg in self.list_audio_segments(meeting_id):
+            start_ms = int(seg.get("timeline_start_ms") or 0)
+            dur_ms = int(seg.get("duration_ms") or 0)
+            fp = Path(seg.get("file_path") or "")
+            if fp.is_file():
+                fsize = fp.stat().st_size
+                if fsize > 44:
+                    dur_ms = max(dur_ms, (fsize - 44) // 32)
+            end_ms = start_ms + dur_ms
+            if end_ms > max_end:
+                max_end = end_ms
+        return max_end
+
     def list_glossary(self, meeting_id: str, enabled_only: bool = False) -> list[dict[str, Any]]:
         sql = "SELECT * FROM glossary_terms WHERE meeting_id = ?"
         if enabled_only:
@@ -704,43 +728,46 @@ class MeetingRepository:
         enabled: bool = True,
     ) -> dict[str, Any]:
         clean_src = source_term.strip()
-        existing = self.db.query_one(
-            """
-            SELECT * FROM glossary_terms
-            WHERE meeting_id = ? AND LOWER(source_term) = LOWER(?)
-            """,
-            (meeting_id, clean_src),
-        )
-        if existing:
-            self.db.execute(
+        with self.db.transaction() as conn:
+            existing = conn.execute(
                 """
-                UPDATE glossary_terms
-                SET target_term = ?, note = ?, enabled = ?
-                WHERE id = ?
+                SELECT * FROM glossary_terms
+                WHERE meeting_id = ? AND LOWER(source_term) = LOWER(?)
                 """,
-                (
-                    target_term.strip() or existing["target_term"],
-                    note.strip() or existing["note"],
-                    1 if enabled else 0,
-                    existing["id"],
-                ),
-            )
-            row = self.db.query_one("SELECT * FROM glossary_terms WHERE id = ?", (existing["id"],))
-            row["enabled"] = bool(row["enabled"])  # type: ignore[index]
-            return row  # type: ignore[return-value]
+                (meeting_id, clean_src),
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE glossary_terms
+                    SET target_term = ?, note = ?, enabled = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        target_term.strip() or existing["target_term"],
+                        note.strip() or existing["note"],
+                        1 if enabled else 0,
+                        existing["id"],
+                    ),
+                )
+                row = dict(
+                    conn.execute("SELECT * FROM glossary_terms WHERE id = ?", (existing["id"],)).fetchone()
+                )
+                row["enabled"] = bool(row["enabled"])
+                return row
 
-        gid = _new_id()
-        now = _utc_now()
-        self.db.execute(
-            """
-            INSERT INTO glossary_terms (id, meeting_id, source_term, target_term, note, source, enabled, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (gid, meeting_id, clean_src, target_term.strip(), note.strip(), source, 1 if enabled else 0, now),
-        )
-        row = self.db.query_one("SELECT * FROM glossary_terms WHERE id = ?", (gid,))
-        row["enabled"] = bool(row["enabled"])  # type: ignore[index]
-        return row  # type: ignore[return-value]
+            gid = _new_id()
+            now = _utc_now()
+            conn.execute(
+                """
+                INSERT INTO glossary_terms (id, meeting_id, source_term, target_term, note, source, enabled, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (gid, meeting_id, clean_src, target_term.strip(), note.strip(), source, 1 if enabled else 0, now),
+            )
+            row = dict(conn.execute("SELECT * FROM glossary_terms WHERE id = ?", (gid,)).fetchone())
+            row["enabled"] = bool(row["enabled"])
+            return row
 
     def update_glossary_term(self, term_id: str, **fields: Any) -> dict[str, Any] | None:
         allowed = {"source_term", "target_term", "note", "enabled"}
@@ -767,6 +794,25 @@ class MeetingRepository:
 
     # ───────────────────────── Advisor Cards & Live Digest ─────────────────────────
 
+    def _compute_utterance_range(self, src_ids: list[str]) -> tuple[int | None, int | None, int]:
+        clean_ids = [str(x) for x in src_ids if x]
+        if not clean_ids:
+            return None, None, 0
+        placeholders = ",".join("?" for _ in clean_ids)
+        stats = self.db.query_one(
+            f"""
+            SELECT MIN(start_ms) AS min_s, MAX(end_ms) AS max_e, MAX(seq_no) AS max_seq
+            FROM utterances
+            WHERE id IN ({placeholders})
+            """,
+            tuple(clean_ids),
+        )
+        if stats and stats.get("min_s") is not None:
+            r_start = int(stats["min_s"])
+            r_end = int(stats["max_e"]) if stats.get("max_e") is not None else r_start
+            return r_start, r_end, int(stats.get("max_seq") or 0)
+        return None, None, 0
+
     def _hydrate_advisor_card(self, row: dict[str, Any] | None) -> dict[str, Any] | None:
         if not row:
             return None
@@ -778,28 +824,26 @@ class MeetingRepository:
             row["questions"] = json.loads(row.pop("questions_json", "[]") or "[]")
         except Exception:
             row["questions"] = []
-        # Compute exact recording time range & max seq_no covered by source_utterance_ids
-        src_ids = [str(x) for x in row["source_utterance_ids"] if x]
-        range_start: int | None = None
-        range_end: int | None = None
-        last_seq = 0
-        if src_ids:
-            placeholders = ",".join("?" for _ in src_ids)
-            stats = self.db.query_one(
-                f"""
-                SELECT MIN(start_ms) AS min_s, MAX(end_ms) AS max_e, MAX(seq_no) AS max_seq
-                FROM utterances
-                WHERE id IN ({placeholders})
-                """,
-                tuple(src_ids),
-            )
-            if stats and stats.get("min_s") is not None:
-                range_start = int(stats["min_s"])
-                range_end = int(stats["max_e"]) if stats.get("max_e") is not None else range_start
-                last_seq = int(stats.get("max_seq") or 0)
-        row["range_start_ms"] = range_start
-        row["range_end_ms"] = range_end
-        row["last_utterance_seq"] = last_seq
+        # Use persisted range columns to avoid N+1 SQL queries; lazily backfill legacy rows once
+        if row.get("range_start_ms") is None and row["source_utterance_ids"]:
+            r_start, r_end, last_seq = self._compute_utterance_range(row["source_utterance_ids"])
+            row["range_start_ms"] = r_start
+            row["range_end_ms"] = r_end
+            row["last_utterance_seq"] = last_seq
+            if r_start is not None:
+                try:
+                    self.db.execute(
+                        """
+                        UPDATE advisor_cards
+                        SET range_start_ms = ?, range_end_ms = ?, last_utterance_seq = ?
+                        WHERE id = ?
+                        """,
+                        (r_start, r_end, last_seq, row["id"]),
+                    )
+                except Exception:
+                    pass
+        else:
+            row["last_utterance_seq"] = int(row.get("last_utterance_seq") or 0)
         return row
 
     def create_advisor_card(
@@ -814,12 +858,14 @@ class MeetingRepository:
     ) -> dict[str, Any]:
         cid = _new_id()
         now = _utc_now()
+        r_start, r_end, last_seq = self._compute_utterance_range(source_utterance_ids)
         self.db.execute(
             """
             INSERT INTO advisor_cards (
                 id, meeting_id, trigger_type, source_utterance_ids,
-                topic_tag, insight_zh, questions_json, perspective_zh, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                topic_tag, insight_zh, questions_json, perspective_zh,
+                range_start_ms, range_end_ms, last_utterance_seq, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 cid,
@@ -830,17 +876,26 @@ class MeetingRepository:
                 insight_zh,
                 json.dumps(questions, ensure_ascii=False),
                 perspective_zh,
+                r_start,
+                r_end,
+                last_seq,
                 now,
             ),
         )
         row = self.db.query_one("SELECT * FROM advisor_cards WHERE id = ?", (cid,))
         return self._hydrate_advisor_card(row)  # type: ignore[return-value]
 
-    def list_advisor_cards(self, meeting_id: str) -> list[dict[str, Any]]:
-        rows = self.db.query_all(
-            "SELECT * FROM advisor_cards WHERE meeting_id = ? ORDER BY created_at DESC",
-            (meeting_id,),
-        )
+    def list_advisor_cards(self, meeting_id: str, limit: int | None = None) -> list[dict[str, Any]]:
+        if limit is not None:
+            rows = self.db.query_all(
+                "SELECT * FROM advisor_cards WHERE meeting_id = ? ORDER BY created_at DESC LIMIT ?",
+                (meeting_id, max(1, int(limit))),
+            )
+        else:
+            rows = self.db.query_all(
+                "SELECT * FROM advisor_cards WHERE meeting_id = ? ORDER BY created_at DESC",
+                (meeting_id,),
+            )
         return [self._hydrate_advisor_card(r) for r in rows]  # type: ignore[misc]
 
     def _hydrate_digest(self, row: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -882,31 +937,35 @@ class MeetingRepository:
         open_questions: list[str],
         action_items: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        latest = self.get_latest_digest(meeting_id)
-        version = (int(latest["version"]) + 1) if latest else 1
         did = _new_id()
         now = _utc_now()
-        self.db.execute(
-            """
-            INSERT INTO live_digests (
-                id, meeting_id, version, last_utterance_seq, current_topic,
-                key_points_json, consensus_json, open_questions_json, action_items_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                did,
-                meeting_id,
-                version,
-                last_utterance_seq,
-                current_topic,
-                json.dumps(key_points, ensure_ascii=False),
-                json.dumps(consensus, ensure_ascii=False),
-                json.dumps(open_questions, ensure_ascii=False),
-                json.dumps(action_items, ensure_ascii=False),
-                now,
-            ),
-        )
-        row = self.db.query_one("SELECT * FROM live_digests WHERE id = ?", (did,))
+        with self.db.transaction() as conn:
+            ver_row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) AS max_ver FROM live_digests WHERE meeting_id = ?",
+                (meeting_id,),
+            ).fetchone()
+            version = (int(ver_row["max_ver"]) if ver_row else 0) + 1
+            conn.execute(
+                """
+                INSERT INTO live_digests (
+                    id, meeting_id, version, last_utterance_seq, current_topic,
+                    key_points_json, consensus_json, open_questions_json, action_items_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    did,
+                    meeting_id,
+                    version,
+                    last_utterance_seq,
+                    current_topic,
+                    json.dumps(key_points, ensure_ascii=False),
+                    json.dumps(consensus, ensure_ascii=False),
+                    json.dumps(open_questions, ensure_ascii=False),
+                    json.dumps(action_items, ensure_ascii=False),
+                    now,
+                ),
+            )
+            row = dict(conn.execute("SELECT * FROM live_digests WHERE id = ?", (did,)).fetchone())
         return self._hydrate_digest(row)  # type: ignore[return-value]
 
     def get_latest_digest(self, meeting_id: str) -> dict[str, Any] | None:

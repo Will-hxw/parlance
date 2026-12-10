@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import os
 from typing import Any, Literal
+from urllib.parse import urlparse
 
-from fastapi import APIRouter
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, ValidationError
 
 from app.config import (
     LLM_PROVIDER_PRESETS,
@@ -44,10 +45,19 @@ def api_get_settings():
     }
 
 
+def _same_host(url_a: str, url_b: str) -> bool:
+    ha = (urlparse((url_a or "").strip()).hostname or "").lower()
+    hb = (urlparse((url_b or "").strip()).hostname or "").lower()
+    return ha == hb
+
+
 @router.put("/settings")
 def api_save_settings(payload: dict[str, Any]):
     c = get_container()
-    c.settings_mgr.save(payload)
+    try:
+        c.settings_mgr.save(payload)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=f"配置参数格式不正确：{exc.errors()[0].get('msg', str(exc))}")
     return {"ok": True, "settings": c.settings_mgr.to_masked_dict()}
 
 
@@ -56,11 +66,28 @@ async def api_test_llm(req: TestLLMReq):
     c = get_container()
     slot_override = None
     if req.override:
-        base = c.settings_mgr.current.model_dump()[req.slot_name]
-        merged = {**base, **{k: v for k, v in req.override.items() if k != "has_api_key"}}
+        all_cur = c.settings_mgr.current.model_dump()
+        base = all_cur[req.slot_name]
+        clone_src = req.override.get("clone_key_from")
+        merged = {
+            **base,
+            **{k: v for k, v in req.override.items() if k not in ("has_api_key", "clone_key_from")},
+        }
         if isinstance(merged.get("api_key"), str) and is_masked_placeholder(merged["api_key"]):
-            merged["api_key"] = base.get("api_key", "")
-        slot_override = LLMSlotConfig.model_validate(merged)
+            if clone_src in ("llm_refine", "llm_advisor", "llm_vision", "llm_audio"):
+                src_cfg = all_cur[clone_src]
+                if _same_host(merged.get("base_url", ""), src_cfg.get("base_url", "")):
+                    merged["api_key"] = src_cfg.get("api_key", "")
+                else:
+                    merged["api_key"] = ""
+            elif _same_host(merged.get("base_url", ""), base.get("base_url", "")):
+                merged["api_key"] = base.get("api_key", "")
+            else:
+                merged["api_key"] = ""
+        try:
+            slot_override = LLMSlotConfig.model_validate(merged)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=f"槽位参数无效：{exc}")
     return await c.session_mgr.llm_router.test_slot(req.slot_name, slot_override=slot_override)
 
 
@@ -71,7 +98,10 @@ async def api_test_stt(req: TestSTTReq):
     if req.override:
         merged = {**base, **{k: v for k, v in req.override.items() if k != "has_api_key"}}
         if isinstance(merged.get("api_key"), str) and is_masked_placeholder(merged["api_key"]):
-            merged["api_key"] = base.get("api_key", "")
+            if _same_host(merged.get("ws_url_override", ""), base.get("ws_url_override", "")):
+                merged["api_key"] = base.get("api_key", "")
+            else:
+                merged["api_key"] = ""
     else:
         merged = base
 

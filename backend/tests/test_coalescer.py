@@ -53,3 +53,92 @@ def test_coalescer_flushes_immediately_on_speaker_switch():
     rem = c.flush_all()
     assert len(rem) == 1
     assert rem[0].speaker_label == "2"
+
+
+def test_coalescer_preserves_soniox_subword_bpe_tokens_without_extra_spaces():
+    c = UtteranceCoalescer(map_mic_single_speaker=False)
+    subwords = [
+        (" Ok", 0, 100),
+        ("ay", 100, 200),
+        (",", 200, 250),
+        (" Fe", 300, 400),
+        ("el", 400, 500),
+        (" fre", 500, 600),
+        ("e", 600, 650),
+        (".", 650, 700),
+        (" we'll", 800, 950),
+        (" transl", 950, 1100),
+        ("ate", 1100, 1200),
+        (" lat", 1200, 1300),
+        ("er.", 1300, 1400),
+    ]
+    tokens = [
+        STTToken(
+            text=txt,
+            is_final=True,
+            speaker="1",
+            language="en",
+            start_ms=s,
+            end_ms=e,
+            is_subword=True,
+        )
+        for txt, s, e in subwords
+    ]
+    flushed, draft = c.ingest_tokens("mic", tokens, now_mono=5.0)
+    assert flushed == []
+    assert draft is not None
+    assert draft["raw_text"] == "Okay, Feel free. we'll translate later."
+    # Offline single-mic mode must NOT force Speaker 1 into 'mic_local' ("我")
+    assert draft["speaker_label"] == "1"
+
+    rem = c.flush_all()
+    assert len(rem) == 1
+    assert rem[0].text == "Okay, Feel free. we'll translate later."
+    assert rem[0].speaker_label == "1"
+
+
+def test_coalescer_drops_pure_filler_noise_and_splits_on_punctuation_boundary():
+    c = UtteranceCoalescer(max_duration_sec=16.0)
+    # Pure filler noise should be dropped silently instead of creating a wasted card
+    c.ingest_tokens(
+        "mic",
+        [STTToken(text="嗯。", is_final=True, speaker="1", language="zh", start_ms=0, end_ms=400, is_subword=True)],
+        now_mono=1.0,
+    )
+    assert c.poll_timeouts(now_mono=5.0) == []
+
+    # Soft ceiling (>75% of 16s = 12s) waits for punctuation instead of cutting mid-word
+    flushed, _ = c.ingest_tokens(
+        "system",
+        [
+            STTToken(
+                text=" We need to evaluate the differences between Quasar Sandbox and containers",
+                is_final=True,
+                speaker="1",
+                language="en",
+                start_ms=0,
+                end_ms=13000,
+                is_subword=True,
+            )
+        ],
+        now_mono=13.0,
+    )
+    assert flushed == []  # No punctuation yet -> keep accumulating cleanly
+
+    flushed2, _ = c.ingest_tokens(
+        "system",
+        [
+            STTToken(
+                text=" in tomorrow's review.",
+                is_final=True,
+                speaker="1",
+                language="en",
+                start_ms=13000,
+                end_ms=14500,
+                is_subword=True,
+            )
+        ],
+        now_mono=14.5,
+    )
+    assert len(flushed2) == 1
+    assert flushed2[0].text.endswith("review.")

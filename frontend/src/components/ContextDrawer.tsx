@@ -9,8 +9,18 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { api } from '../api/client';
 import { useMeetingStore } from '../stores/meetingStore';
+
+function extractUploadUrl(filePath?: string): string {
+  if (!filePath) return '';
+  const norm = filePath.replace(/\\/g, '/');
+  const marker = '/uploads/';
+  const idx = norm.lastIndexOf(marker);
+  if (idx >= 0) return `/api/uploads/${norm.slice(idx + marker.length)}`;
+  return '';
+}
 
 export const ContextDrawer: React.FC = () => {
   const {
@@ -22,7 +32,18 @@ export const ContextDrawer: React.FC = () => {
     setGlossary,
     toggleContextDrawer,
     pushToast,
-  } = useMeetingStore();
+  } = useMeetingStore(
+    useShallow((s) => ({
+      meeting: s.meeting,
+      docs: s.docs,
+      glossary: s.glossary,
+      setMeeting: s.setMeeting,
+      setDocs: s.setDocs,
+      setGlossary: s.setGlossary,
+      toggleContextDrawer: s.toggleContextDrawer,
+      pushToast: s.pushToast,
+    }))
+  );
 
   const [topic, setTopic] = useState('');
   const [domain, setDomain] = useState('');
@@ -33,6 +54,8 @@ export const ContextDrawer: React.FC = () => {
 
   const [uploading, setUploading] = useState(false);
   const [extracting, setExtracting] = useState(false);
+  const [applyingExtracted, setApplyingExtracted] = useState(false);
+  const [addingTerm, setAddingTerm] = useState(false);
   const [extractedDraft, setExtractedDraft] = useState<{
     background_summary: string;
     domain: string;
@@ -46,20 +69,31 @@ export const ContextDrawer: React.FC = () => {
   const [batchLines, setBatchLines] = useState('');
 
   const fileRef = useRef<HTMLInputElement>(null);
+  const syncedMeetingRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (meeting) {
+    if (meeting && syncedMeetingRef.current !== meeting.id) {
+      syncedMeetingRef.current = meeting.id;
       setTopic(meeting.topic || '');
       setDomain(meeting.domain || '');
       setGoal(meeting.goal || '');
       setUserStance(meeting.user_stance || '');
       setBgSummary(meeting.background_summary || '');
     }
-  }, [meeting?.id, meeting?.background_summary, meeting?.topic, meeting?.domain]);
+  }, [meeting]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') toggleContextDrawer(false);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [toggleContextDrawer]);
 
   if (!meeting) return null;
 
   const handleSaveMeta = async () => {
+    if (savingMeta) return;
     setSavingMeta(true);
     try {
       const res = await api.updateMeeting(meeting.id, {
@@ -79,16 +113,22 @@ export const ContextDrawer: React.FC = () => {
   };
 
   const handleUploadFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
+    if (!files || files.length === 0 || uploading) return;
+    const targetMeetingId = meeting.id;
     setUploading(true);
+    let okCount = 0;
     try {
-      const nextDocs = [...docs];
       for (const f of Array.from(files)) {
-        const res = await api.uploadDoc(meeting.id, f);
-        nextDocs.push(res.doc);
+        const res = await api.uploadDoc(targetMeetingId, f);
+        okCount += 1;
+        const st = useMeetingStore.getState();
+        if (st.activeMeetingId === targetMeetingId) {
+          setDocs([...st.docs, res.doc]);
+        }
       }
-      setDocs(nextDocs);
-      pushToast('info', `已导入 ${files.length} 份`);
+      if (okCount > 0) {
+        pushToast('info', `已导入 ${okCount} 份`);
+      }
     } catch (err) {
       pushToast('error', (err as Error).message);
     } finally {
@@ -99,13 +139,14 @@ export const ContextDrawer: React.FC = () => {
   const handleDeleteDoc = async (docId: string) => {
     try {
       await api.deleteDoc(docId);
-      setDocs(docs.filter((d) => d.id !== docId));
+      setDocs(useMeetingStore.getState().docs.filter((d) => d.id !== docId));
     } catch (err) {
       pushToast('error', (err as Error).message);
     }
   };
 
   const handleExtract = async () => {
+    if (extracting) return;
     setExtracting(true);
     try {
       const res = await api.extractContext(meeting.id);
@@ -122,7 +163,8 @@ export const ContextDrawer: React.FC = () => {
   };
 
   const handleApplyExtracted = async () => {
-    if (!extractedDraft) return;
+    if (!extractedDraft || applyingExtracted) return;
+    setApplyingExtracted(true);
     try {
       const res = await api.applyExtractedContext(meeting.id, {
         background_summary: extractedDraft.background_summary,
@@ -137,31 +179,38 @@ export const ContextDrawer: React.FC = () => {
       pushToast('info', '已生效');
     } catch (err) {
       pushToast('error', (err as Error).message);
+    } finally {
+      setApplyingExtracted(false);
     }
   };
 
   const handleAddTerm = async () => {
-    if (!newSrc.trim()) return;
+    if (!newSrc.trim() || addingTerm) return;
+    setAddingTerm(true);
     try {
       const res = await api.addGlossary(meeting.id, {
         source_term: newSrc.trim(),
         target_term: newTgt.trim(),
         note: newNote.trim(),
       });
-      const exists = glossary.some((g) => g.id === res.term.id);
+      const cur = useMeetingStore.getState().glossary;
+      const exists = cur.some((g) => g.id === res.term.id);
       setGlossary(
-        exists ? glossary.map((g) => (g.id === res.term.id ? res.term : g)) : [...glossary, res.term]
+        exists ? cur.map((g) => (g.id === res.term.id ? res.term : g)) : [...cur, res.term]
       );
       setNewSrc('');
       setNewTgt('');
       setNewNote('');
     } catch (err) {
       pushToast('error', (err as Error).message);
+    } finally {
+      setAddingTerm(false);
     }
   };
 
   const handleBatchAdd = async () => {
-    if (!batchLines.trim()) return;
+    if (!batchLines.trim() || addingTerm) return;
+    setAddingTerm(true);
     try {
       const res = await api.batchAddGlossary(meeting.id, batchLines);
       setGlossary(res.glossary);
@@ -169,13 +218,15 @@ export const ContextDrawer: React.FC = () => {
       setBatchMode(false);
     } catch (err) {
       pushToast('error', (err as Error).message);
+    } finally {
+      setAddingTerm(false);
     }
   };
 
   const handleDeleteTerm = async (id: string) => {
     try {
       await api.deleteGlossary(id);
-      setGlossary(glossary.filter((g) => g.id !== id));
+      setGlossary(useMeetingStore.getState().glossary.filter((g) => g.id !== id));
     } catch (err) {
       pushToast('error', (err as Error).message);
     }
@@ -300,7 +351,9 @@ export const ContextDrawer: React.FC = () => {
 
             {docs.length === 0 ? (
               <div
-                onClick={() => fileRef.current?.click()}
+                onClick={() => {
+                  if (!uploading) fileRef.current?.click();
+                }}
                 className="tactile cursor-pointer rounded-[14px] p-5 text-center text-[12.5px]"
                 style={{ background: 'var(--surface)', color: 'var(--ink-muted)' }}
               >
@@ -309,9 +362,7 @@ export const ContextDrawer: React.FC = () => {
             ) : (
               <div className="space-y-2">
                 {docs.map((d) => {
-                  const thumbUrl = d.thumb_path
-                    ? `/api/uploads/${d.thumb_path.split('uploads').pop()?.replace(/\\/g, '/').replace(/^\//, '')}`
-                    : '';
+                  const thumbUrl = extractUploadUrl(d.thumb_path);
                   return (
                     <div
                       key={d.id}
@@ -398,10 +449,11 @@ export const ContextDrawer: React.FC = () => {
                     取消
                   </button>
                   <button
+                    disabled={applyingExtracted}
                     onClick={handleApplyExtracted}
                     className="tactile btn-cta h-8 rounded-[10px] px-3 text-[12px] font-medium"
                   >
-                    应用
+                    {applyingExtracted ? '应用中…' : '应用'}
                   </button>
                 </div>
               </div>
@@ -433,10 +485,11 @@ export const ContextDrawer: React.FC = () => {
                   className="input-flat p-3 text-[12.5px]"
                 />
                 <button
+                  disabled={addingTerm}
                   onClick={handleBatchAdd}
                   className="tactile btn-cta h-8 rounded-[10px] px-3 text-[12px] font-medium"
                 >
-                  导入
+                  {addingTerm ? '导入中…' : '导入'}
                 </button>
               </div>
             ) : (
@@ -444,25 +497,35 @@ export const ContextDrawer: React.FC = () => {
                 <input
                   value={newSrc}
                   onChange={(e) => setNewSrc(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && handleAddTerm()}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                    if (e.key === 'Enter') handleAddTerm();
+                  }}
                   placeholder="原词"
                   className="input-flat h-9 w-1/3 px-2.5 text-[12.5px]"
                 />
                 <input
                   value={newTgt}
                   onChange={(e) => setNewTgt(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && handleAddTerm()}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                    if (e.key === 'Enter') handleAddTerm();
+                  }}
                   placeholder="译法"
                   className="input-flat h-9 w-1/3 px-2.5 text-[12.5px]"
                 />
                 <input
                   value={newNote}
                   onChange={(e) => setNewNote(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && handleAddTerm()}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                    if (e.key === 'Enter') handleAddTerm();
+                  }}
                   placeholder="备注"
                   className="input-flat h-9 flex-1 px-2.5 text-[12.5px]"
                 />
                 <button
+                  disabled={addingTerm}
                   onClick={handleAddTerm}
                   className="tactile btn-cta flex h-9 w-9 shrink-0 items-center justify-center rounded-[11px]"
                 >

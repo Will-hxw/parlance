@@ -102,7 +102,7 @@
   --progress-track: #232732;
   --progress-fill: #f3f4f6;
   --scrim: rgba(0, 0, 0, 0.68);
-  --divider: #191c22;
+  --divider: #262a35;
 
   --desktop-shadow: 0 24px 72px rgba(0, 0, 0, 0.55);
   --nav-pill-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
@@ -369,14 +369,15 @@ button:disabled {
 .prose-editorial blockquote {
   margin: 0.6em 0;
   padding: 0.65em 0.95em;
-  background: var(--surface);
-  border-radius: 12px;
+  background: var(--bg-canvas);
+  border-left: 2px solid var(--divider);
+  border-radius: 10px;
   color: var(--ink-primary);
 }
 .prose-editorial code {
   font-family: "JetBrains Mono", Consolas, monospace;
   font-size: 12.5px;
-  background: var(--surface);
+  background: var(--bg-canvas);
   padding: 2px 5px;
   border-radius: 6px;
 }

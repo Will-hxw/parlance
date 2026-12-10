@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable
 
+from app.config import UPLOADS_DIR
 from app.context.memory import ContextAssembler, format_timestamp_ms
 from app.db.repository import MeetingRepository
 from app.llm.router import LLMRouter
@@ -24,6 +26,20 @@ logger = logging.getLogger("meeting_ai.pipeline.advisor")
 BroadcastFn = Callable[[str, dict], Awaitable[None]]
 
 
+def _resolve_safe_upload_image(image_path: str) -> Path | None:
+    """Ensure any user-supplied image_path resolves strictly inside UPLOADS_DIR."""
+    if not image_path or not image_path.strip():
+        return None
+    try:
+        base = UPLOADS_DIR.resolve()
+        candidate = Path(image_path).resolve()
+        if candidate.is_relative_to(base) and candidate.is_file():
+            return candidate
+    except Exception:
+        return None
+    return None
+
+
 class MeetingAdvisorEngine:
     def __init__(
         self,
@@ -36,6 +52,14 @@ class MeetingAdvisorEngine:
         self.llm_router = llm_router
         self.assembler = assembler
         self.broadcast = broadcast
+        self._digest_locks: dict[str, asyncio.Lock] = {}
+
+    def _get_digest_lock(self, meeting_id: str) -> asyncio.Lock:
+        lock = self._digest_locks.get(meeting_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._digest_locks[meeting_id] = lock
+        return lock
 
     def _format_range_label(self, utts: list[dict[str, Any]]) -> str:
         if not utts:
@@ -64,7 +88,7 @@ class MeetingAdvisorEngine:
         return "\n".join(lines)
 
     def _summarize_recent_advisor_cards(self, meeting_id: str, limit: int = 3) -> str:
-        cards = self.repo.list_advisor_cards(meeting_id)[:limit]
+        cards = self.repo.list_advisor_cards(meeting_id, limit=limit)
         if not cards:
             return ""
         blocks: list[str] = []
@@ -206,7 +230,11 @@ class MeetingAdvisorEngine:
         return card
 
     async def refresh_live_digest(self, meeting_id: str) -> dict[str, Any]:
-        """Incrementally update the structured rolling Live Digest with explicit old/new range boundaries."""
+        """Incrementally update the structured rolling Live Digest with per-meeting concurrency lock."""
+        async with self._get_digest_lock(meeting_id):
+            return await self._refresh_live_digest_locked(meeting_id)
+
+    async def _refresh_live_digest_locked(self, meeting_id: str) -> dict[str, Any]:
         latest = self.repo.get_latest_digest(meeting_id)
         last_seq = int(latest["last_utterance_seq"]) if latest else 0
         all_utts = self.repo.list_utterances(meeting_id)
@@ -312,11 +340,13 @@ class MeetingAdvisorEngine:
         quoted_utterance_id: str = "",
     ) -> AsyncIterator[dict[str, Any]]:
         """Persist user message, stream assistant reply with full L1+L2+L3+L4 context (+ optional image)."""
+        safe_img = _resolve_safe_upload_image(image_path)
+        clean_image_path = str(safe_img) if safe_img else ""
         user_msg = self.repo.create_chat_message(
             meeting_id=meeting_id,
             role="user",
             content=user_question,
-            image_path=image_path,
+            image_path=clean_image_path,
             quoted_utterance_id=quoted_utterance_id,
         )
         yield {"type": "user_message", "message": user_msg}
@@ -332,8 +362,8 @@ class MeetingAdvisorEngine:
                 )
 
         image_data_uri = ""
-        if image_path and Path(image_path).exists():
-            raw = Path(image_path).read_bytes()
+        if safe_img:
+            raw = await asyncio.to_thread(safe_img.read_bytes)
             b64 = base64.b64encode(raw).decode("ascii")
             image_data_uri = f"data:image/jpeg;base64,{b64}"
 
@@ -372,9 +402,10 @@ class MeetingAdvisorEngine:
         img_budget = 2
         for h in reversed(raw_history[-8:]):
             item = dict(h)
-            hp = h.get("image_path") or ""
-            if slot_name == "llm_vision" and hp and img_budget > 0 and Path(hp).exists():
-                b64_h = base64.b64encode(Path(hp).read_bytes()).decode("ascii")
+            hp = _resolve_safe_upload_image(h.get("image_path") or "")
+            if slot_name == "llm_vision" and hp and img_budget > 0:
+                raw_h = await asyncio.to_thread(hp.read_bytes)
+                b64_h = base64.b64encode(raw_h).decode("ascii")
                 item["image_data_uri"] = f"data:image/jpeg;base64,{b64_h}"
                 img_budget -= 1
             history_enriched.append(item)

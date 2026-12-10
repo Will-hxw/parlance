@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import logging
+import re
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -209,12 +211,17 @@ async def ingest_uploaded_file(
     llm_router: LLMRouter | None = None,
 ) -> ParsedDocument:
     ext = Path(filename).suffix.lower()
+    clean_base_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", Path(filename).name)[:120] or f"file{ext}"
     if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"):
-        main_path, thumb_path, data_uri = save_and_resize_image(raw_bytes, meeting_id, filename)
+        if len(raw_bytes) > 15 * 1024 * 1024:
+            raise ValueError("图片体积超过 15MB 限制")
+        main_path, thumb_path, data_uri = await asyncio.to_thread(
+            save_and_resize_image, raw_bytes, meeting_id, clean_base_name
+        )
         parsed_text = await analyze_image_with_vision(
-            llm_router, data_uri, hint=f"会议资料图片：{filename}"
+            llm_router, data_uri, hint=f"会议资料图片：{clean_base_name}"
         ) if llm_router else ""
-        chunks = chunk_text_with_overlap([(f"图片:{filename}", parsed_text)])
+        chunks = chunk_text_with_overlap([(f"图片:{clean_base_name}", parsed_text)])
         return ParsedDocument(
             doc_type="image",
             file_path=main_path,
@@ -226,27 +233,27 @@ async def ingest_uploaded_file(
 
     if len(raw_bytes) > MAX_DOC_BYTES:
         raise ValueError("文档体积超过 30MB 限制")
+    if ext not in (".pdf", ".docx", ".md", ".markdown", ".txt"):
+        raise ValueError(f"暂不支持的文件格式：{ext}（支持 .pdf, .docx, .md, .txt, .png, .jpg, .webp）")
 
     target_dir = UPLOADS_DIR / meeting_id
     target_dir.mkdir(parents=True, exist_ok=True)
-    safe_name = f"{uuid.uuid4().hex[:8]}_{Path(filename).name}"
+    safe_name = f"{uuid.uuid4().hex[:8]}_{clean_base_name}"
     saved_path = target_dir / safe_name
-    saved_path.write_bytes(raw_bytes)
+    await asyncio.to_thread(saved_path.write_bytes, raw_bytes)
 
     if ext == ".pdf":
         doc_type = "pdf"
         pages = await parse_pdf_bytes(raw_bytes, llm_router=llm_router)
     elif ext == ".docx":
         doc_type = "docx"
-        pages = parse_docx_bytes(raw_bytes)
+        pages = await asyncio.to_thread(parse_docx_bytes, raw_bytes)
     elif ext in (".md", ".markdown"):
         doc_type = "md"
-        pages = parse_plain_text(raw_bytes, filename)
-    elif ext == ".txt":
-        doc_type = "txt"
-        pages = parse_plain_text(raw_bytes, filename)
+        pages = parse_plain_text(raw_bytes, clean_base_name)
     else:
-        raise ValueError(f"暂不支持的文件格式：{ext}（支持 .pdf, .docx, .md, .txt, .png, .jpg, .webp）")
+        doc_type = "txt"
+        pages = parse_plain_text(raw_bytes, clean_base_name)
 
     raw_text = "\n\n".join(f"[{lbl}]\n{txt}" for lbl, txt in pages if txt.strip())
     chunks = chunk_text_with_overlap(pages)

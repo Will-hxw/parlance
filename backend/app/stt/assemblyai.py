@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 import httpx
 import websockets
 
-from app.stt.base import STTEvent, STTProvider, STTSessionConfig, STTToken
+from app.stt.base import FatalSTTError, STTEvent, STTProvider, STTSessionConfig, STTToken
 
 logger = logging.getLogger("meeting_ai.stt.assemblyai")
 
@@ -36,20 +36,37 @@ class AssemblyAIRealtimeProvider(STTProvider):
         self._closed = False
         self._runner_task = asyncio.create_task(self._supervisor(), name=f"aai-{config.channel}")
 
-    async def send_audio(self, pcm16_bytes: bytes, timeline_ms: int = 0) -> None:
+    def enqueue_audio(self, pcm16_bytes: bytes, timeline_ms: int = 0) -> None:
         if self._closed or not pcm16_bytes:
             return
         self._last_timeline_ms = timeline_ms
         try:
             self._audio_queue.put_nowait(pcm16_bytes)
         except asyncio.QueueFull:
-            pass
+            try:
+                self._audio_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                self._audio_queue.put_nowait(pcm16_bytes)
+            except asyncio.QueueFull:
+                pass
+
+    async def send_audio(self, pcm16_bytes: bytes, timeline_ms: int = 0) -> None:
+        self.enqueue_audio(pcm16_bytes, timeline_ms=timeline_ms)
+
+    def _drain_audio_queue(self) -> None:
+        while True:
+            try:
+                self._audio_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
 
     async def send_keepalive(self) -> None:
         pass
 
     async def finalize(self) -> None:
-        if self._ws is not None:
+        if self._ws is not None and not self._closed:
             try:
                 await self._ws.send(json.dumps({"type": "ForceEndpoint"}))
             except Exception:
@@ -60,19 +77,29 @@ class AssemblyAIRealtimeProvider(STTProvider):
         try:
             self._audio_queue.put_nowait(None)
         except asyncio.QueueFull:
-            pass
+            self._drain_audio_queue()
+            try:
+                self._audio_queue.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
+        if self._runner_task:
+            try:
+                await asyncio.wait_for(asyncio.shield(self._runner_task), timeout=0.4)
+            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                pass
+            if not self._runner_task.done():
+                self._runner_task.cancel()
+                try:
+                    await self._runner_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            self._runner_task = None
         if self._ws is not None:
             try:
-                await self._ws.send(json.dumps({"type": "Terminate"}))
                 await self._ws.close()
             except Exception:
                 pass
-        if self._runner_task:
-            self._runner_task.cancel()
-            try:
-                await self._runner_task
-            except (asyncio.CancelledError, Exception):
-                pass
+            self._ws = None
         await self._event_queue.put(None)
 
     async def events(self) -> AsyncIterator[STTEvent]:
@@ -100,25 +127,42 @@ class AssemblyAIRealtimeProvider(STTProvider):
 
                 async with websockets.connect(ws_url, **kwargs) as ws:
                     self._ws = ws
+                    self._drain_audio_queue()
                     backoff = 1.0
                     await self._event_queue.put(
                         STTEvent(kind="status", channel=cfg.channel, status="connected", message="AssemblyAI 已连接")
                     )
                     sender = asyncio.create_task(self._send_loop(ws))
                     receiver = asyncio.create_task(self._recv_loop(ws, cfg.channel))
-                    done, pending = await asyncio.wait(
-                        {sender, receiver}, return_when=asyncio.FIRST_COMPLETED
-                    )
-                    for p in pending:
-                        p.cancel()
-                    for d in done:
-                        exc = d.exception()
-                        if exc and not isinstance(exc, asyncio.CancelledError):
-                            raise exc
+                    try:
+                        done, pending = await asyncio.wait(
+                            {sender, receiver}, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        for p in pending:
+                            p.cancel()
+                        await asyncio.gather(*pending, return_exceptions=True)
+                        for d in done:
+                            if not d.cancelled():
+                                exc = d.exception()
+                                if exc and not isinstance(exc, asyncio.CancelledError):
+                                    raise exc
+                    finally:
+                        for task in (sender, receiver):
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(sender, receiver, return_exceptions=True)
             except asyncio.CancelledError:
+                break
+            except FatalSTTError:
                 break
             except Exception as exc:
                 if self._closed:
+                    break
+                status_code = getattr(getattr(exc, "response", None), "status_code", None)
+                if status_code in (400, 401, 402, 403, 404):
+                    await self._event_queue.put(
+                        STTEvent(kind="error", channel=cfg.channel, message=f"AssemblyAI 鉴权错误 (HTTP {status_code})：{str(exc)[:140]}")
+                    )
                     break
                 logger.warning("AssemblyAI [%s] error: %s; retrying in %.1fs", cfg.channel, exc, backoff)
                 await self._event_queue.put(
@@ -132,11 +176,22 @@ class AssemblyAIRealtimeProvider(STTProvider):
         await self._event_queue.put(STTEvent(kind="status", channel=cfg.channel, status="closed"))
 
     async def _send_loop(self, ws: Any) -> None:
-        while not self._closed:
-            chunk = await self._audio_queue.get()
-            if chunk is None:
+        try:
+            while not self._closed:
+                chunk = await self._audio_queue.get()
+                if chunk is None:
+                    try:
+                        await ws.send(json.dumps({"type": "Terminate"}))
+                    except Exception:
+                        pass
+                    return
+                await ws.send(chunk)
+        except websockets.exceptions.ConnectionClosedOK:
+            return
+        except websockets.exceptions.ConnectionClosed:
+            if self._closed:
                 return
-            await ws.send(chunk)
+            raise
 
     async def _recv_loop(self, ws: Any, channel: str) -> None:
         async for raw in ws:

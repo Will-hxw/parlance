@@ -112,25 +112,50 @@ def _is_cn_direct_endpoint(url: str) -> bool:
 class LLMRouter:
     def __init__(self, settings_mgr: SettingsManager) -> None:
         self.settings_mgr = settings_mgr
+        # Persistent HTTP/TLS connection pools keyed by (event_loop_id, proxy_url, trust_env)
+        self._clients: dict[tuple[int, str, bool], httpx.AsyncClient] = {}
 
     def get_slot(self, slot_name: SlotName) -> LLMSlotConfig:
         return getattr(self.settings_mgr.current, slot_name)
 
-    def _build_client(self, timeout_sec: float, target_url: str = "") -> httpx.AsyncClient:
+    def _get_client(self, target_url: str = "") -> httpx.AsyncClient:
         proxy = self.settings_mgr.current.proxy_url.strip() or None
-        if proxy is None and _is_cn_direct_endpoint(target_url):
-            # Bypass local system proxy for mainland China APIs to cut latency and avoid proxy SSL EOFs
-            return httpx.AsyncClient(
-                timeout=httpx.Timeout(timeout_sec, connect=15.0),
-                proxy=None,
-                trust_env=False,
-                follow_redirects=True,
-            )
-        return httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout_sec, connect=15.0),
-            proxy=proxy,
+        trust_env = not (proxy is None and _is_cn_direct_endpoint(target_url))
+        loop_id = id(asyncio.get_running_loop())
+        key = (loop_id, proxy or "", trust_env)
+        client = self._clients.get(key)
+        if client is not None and not client.is_closed:
+            return client
+        client = httpx.AsyncClient(
+            timeout=httpx.Timeout(120.0, connect=15.0),
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60.0),
+            proxy=proxy if trust_env else None,
+            trust_env=trust_env,
             follow_redirects=True,
         )
+        self._clients[key] = client
+        return client
+
+    async def aclose(self) -> None:
+        clients = list(self._clients.values())
+        self._clients.clear()
+        for c in clients:
+            try:
+                if not c.is_closed:
+                    await c.aclose()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _parse_json_response(r: httpx.Response) -> dict[str, Any]:
+        try:
+            data = r.json()
+        except Exception as exc:
+            snippet = (r.text or "").strip().replace("\n", " ")[:220]
+            raise LLMError(f"上游返回了非 JSON 响应：{snippet or exc}", r.status_code, retryable=True) from exc
+        if not isinstance(data, dict):
+            raise LLMError(f"上游 JSON 格式异常（期望对象）：{str(data)[:200]}", r.status_code, retryable=True)
+        return data
 
     async def complete(
         self,
@@ -179,7 +204,7 @@ class LLMRouter:
                 delay = 1.2 * (2 ** attempt)
                 logger.warning("LLM [%s] attempt %d failed (%s), retrying in %.1fs", slot_name, attempt + 1, err, delay)
                 await asyncio.sleep(delay)
-            except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError) as err:
+            except httpx.TransportError as err:
                 last_err = LLMError(f"网络连接超时或代理异常：{err}", retryable=True)
                 if attempt >= retries:
                     raise last_err
@@ -272,6 +297,10 @@ class LLMRouter:
             if fast_ping:
                 payload["thinking"] = {"type": "disabled"}
                 return
+            if slot_name == "llm_refine" and not self.settings_mgr.current.pipeline.refine_thinking:
+                # Default fast mode (~0.9s) for live left-column cleanup & translation
+                payload["thinking"] = {"type": "disabled"}
+                return
             payload["reasoning_effort"] = "high"
             min_tokens = 4096 if slot_name == "llm_refine" else 6144
             if int(payload.get("max_tokens") or 0) < min_tokens:
@@ -334,27 +363,28 @@ class LLMRouter:
                 if text_part:
                     yield ("content", text_part)
 
-        async with self._build_client(slot.timeout_sec, endpoint) as client:
-            async with client.stream("POST", endpoint, headers=headers, json=payload) as r:
-                if r.status_code == 400 and ("thinking" in payload or "reasoning_effort" in payload):
-                    body = await r.aread()
-                    b_low = body.decode("utf-8", errors="replace").lower()
-                    if "thinking" in b_low or "reasoning_effort" in b_low:
-                        payload.pop("thinking", None)
-                        payload.pop("reasoning_effort", None)
-                        async with client.stream("POST", endpoint, headers=headers, json=payload) as r2:
-                            if r2.status_code >= 400:
-                                body2 = await r2.aread()
-                                raise _classify_http_error(r2.status_code, body2.decode("utf-8", errors="replace"))
-                            async for ev in _consume(r2):
-                                yield ev
-                        return
-                    raise _classify_http_error(r.status_code, body.decode("utf-8", errors="replace"))
-                if r.status_code >= 400:
-                    body = await r.aread()
-                    raise _classify_http_error(r.status_code, body.decode("utf-8", errors="replace"))
-                async for ev in _consume(r):
-                    yield ev
+        client = self._get_client(endpoint)
+        req_timeout = httpx.Timeout(slot.timeout_sec, connect=15.0)
+        async with client.stream("POST", endpoint, headers=headers, json=payload, timeout=req_timeout) as r:
+            if r.status_code in (400, 422) and ("thinking" in payload or "reasoning_effort" in payload):
+                body = await r.aread()
+                b_low = body.decode("utf-8", errors="replace").lower()
+                if "thinking" in b_low or "reasoning_effort" in b_low:
+                    payload.pop("thinking", None)
+                    payload.pop("reasoning_effort", None)
+                    async with client.stream("POST", endpoint, headers=headers, json=payload, timeout=req_timeout) as r2:
+                        if r2.status_code >= 400:
+                            body2 = await r2.aread()
+                            raise _classify_http_error(r2.status_code, body2.decode("utf-8", errors="replace"))
+                        async for ev in _consume(r2):
+                            yield ev
+                    return
+                raise _classify_http_error(r.status_code, body.decode("utf-8", errors="replace"))
+            if r.status_code >= 400:
+                body = await r.aread()
+                raise _classify_http_error(r.status_code, body.decode("utf-8", errors="replace"))
+            async for ev in _consume(r):
+                yield ev
 
     async def stream_chat(
         self,
@@ -402,53 +432,54 @@ class LLMRouter:
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
 
-        async with self._build_client(slot.timeout_sec, endpoint) as client:
-            r = await client.post(endpoint, headers=headers, json=payload)
-            if r.status_code == 400 and ("thinking" in payload or "reasoning_effort" in payload):
-                rl = r.text.lower()
-                if "thinking" in rl or "reasoning_effort" in rl:
-                    payload.pop("thinking", None)
-                    payload.pop("reasoning_effort", None)
-                    r = await client.post(endpoint, headers=headers, json=payload)
-            # Some providers/models (e.g. certain multimodal endpoints) reject response_format
-            if r.status_code == 400 and json_mode and "response_format" in r.text.lower():
-                payload.pop("response_format", None)
-                r = await client.post(endpoint, headers=headers, json=payload)
+        client = self._get_client(endpoint)
+        req_timeout = httpx.Timeout(slot.timeout_sec, connect=15.0)
+        r = await client.post(endpoint, headers=headers, json=payload, timeout=req_timeout)
+        if r.status_code in (400, 422) and ("thinking" in payload or "reasoning_effort" in payload):
+            rl = r.text.lower()
+            if "thinking" in rl or "reasoning_effort" in rl:
+                payload.pop("thinking", None)
+                payload.pop("reasoning_effort", None)
+                r = await client.post(endpoint, headers=headers, json=payload, timeout=req_timeout)
+        # Some providers/models (e.g. certain multimodal endpoints) reject response_format
+        if r.status_code in (400, 422) and json_mode and "response_format" in r.text.lower():
+            payload.pop("response_format", None)
+            r = await client.post(endpoint, headers=headers, json=payload, timeout=req_timeout)
 
-            if r.status_code >= 400:
-                raise _classify_http_error(r.status_code, r.text)
+        if r.status_code >= 400:
+            raise _classify_http_error(r.status_code, r.text)
 
-            data = r.json()
-            choices = data.get("choices") or []
-            if not choices:
-                raise LLMError(f"模型返回缺少 choices 字段：{str(data)[:240]}")
-            msg = choices[0].get("message") or {}
-            content = msg.get("content") or ""
-            if isinstance(content, list):
-                content = "".join(
-                    p.get("text", "") for p in content if isinstance(p, dict)
-                )
-            reasoning = msg.get("reasoning_content") or ""
-            usage_raw = data.get("usage") or {}
-            prompt_t = int(usage_raw.get("prompt_tokens") or 0)
-            comp_t = int(usage_raw.get("completion_tokens") or 0)
-            cached_t = int(
-                usage_raw.get("prompt_cache_hit_tokens")
-                or (usage_raw.get("prompt_tokens_details") or {}).get("cached_tokens")
-                or 0
+        data = self._parse_json_response(r)
+        choices = data.get("choices") or []
+        if not choices:
+            raise LLMError(f"模型返回缺少 choices 字段：{str(data)[:240]}")
+        msg = choices[0].get("message") or {}
+        content = msg.get("content") or ""
+        if isinstance(content, list):
+            content = "".join(
+                p.get("text", "") for p in content if isinstance(p, dict)
             )
-            usage = LLMUsage(
-                prompt_tokens=prompt_t,
-                completion_tokens=comp_t,
-                cached_tokens=cached_t,
-                estimated_cost_usd=_estimate_cost_usd(slot.model, prompt_t, comp_t, cached_t),
-            )
-            return LLMResponse(
-                content=strip_thinking_blocks(content),
-                reasoning_content=reasoning,
-                usage=usage,
-                model=slot.model,
-            )
+        reasoning = msg.get("reasoning_content") or ""
+        usage_raw = data.get("usage") or {}
+        prompt_t = int(usage_raw.get("prompt_tokens") or 0)
+        comp_t = int(usage_raw.get("completion_tokens") or 0)
+        cached_t = int(
+            usage_raw.get("prompt_cache_hit_tokens")
+            or (usage_raw.get("prompt_tokens_details") or {}).get("cached_tokens")
+            or 0
+        )
+        usage = LLMUsage(
+            prompt_tokens=prompt_t,
+            completion_tokens=comp_t,
+            cached_tokens=cached_t,
+            estimated_cost_usd=_estimate_cost_usd(slot.model, prompt_t, comp_t, cached_t),
+        )
+        return LLMResponse(
+            content=strip_thinking_blocks(content),
+            reasoning_content=reasoning,
+            usage=usage,
+            model=slot.model,
+        )
 
     async def _call_gemini(
         self,
@@ -489,28 +520,34 @@ class LLMRouter:
         if system_parts:
             payload["systemInstruction"] = {"parts": system_parts}
 
-        headers = {"x-goog-api-key": slot.api_key.strip(), "Content-Type": "application/json"}
-        async with self._build_client(slot.timeout_sec, endpoint) as client:
-            r = await client.post(endpoint, headers=headers, json=payload)
-            if r.status_code >= 400:
-                raise _classify_http_error(r.status_code, r.text)
-            data = r.json()
-            cands = data.get("candidates") or []
-            if not cands:
-                raise LLMError(f"Gemini 返回空 candidates：{str(data)[:240]}")
-            parts_out = (cands[0].get("content") or {}).get("parts") or []
-            text = "".join(p.get("text", "") for p in parts_out if isinstance(p, dict))
-            meta = data.get("usageMetadata") or {}
-            prompt_t = int(meta.get("promptTokenCount") or 0)
-            comp_t = int(meta.get("candidatesTokenCount") or 0)
-            cached_t = int(meta.get("cachedContentTokenCount") or 0)
-            usage = LLMUsage(
-                prompt_tokens=prompt_t,
-                completion_tokens=comp_t,
-                cached_tokens=cached_t,
-                estimated_cost_usd=_estimate_cost_usd(slot.model, prompt_t, comp_t, cached_t),
-            )
-            return LLMResponse(content=strip_thinking_blocks(text), usage=usage, model=slot.model)
+        headers = {
+            "x-goog-api-key": slot.api_key.strip(),
+            "Content-Type": "application/json",
+            **slot.extra_headers,
+        }
+        client = self._get_client(endpoint)
+        r = await client.post(
+            endpoint, headers=headers, json=payload, timeout=httpx.Timeout(slot.timeout_sec, connect=15.0)
+        )
+        if r.status_code >= 400:
+            raise _classify_http_error(r.status_code, r.text)
+        data = self._parse_json_response(r)
+        cands = data.get("candidates") or []
+        if not cands:
+            raise LLMError(f"Gemini 返回空 candidates：{str(data)[:240]}")
+        parts_out = (cands[0].get("content") or {}).get("parts") or []
+        text = "".join(p.get("text", "") for p in parts_out if isinstance(p, dict))
+        meta = data.get("usageMetadata") or {}
+        prompt_t = int(meta.get("promptTokenCount") or 0)
+        comp_t = int(meta.get("candidatesTokenCount") or 0)
+        cached_t = int(meta.get("cachedContentTokenCount") or 0)
+        usage = LLMUsage(
+            prompt_tokens=prompt_t,
+            completion_tokens=comp_t,
+            cached_tokens=cached_t,
+            estimated_cost_usd=_estimate_cost_usd(slot.model, prompt_t, comp_t, cached_t),
+        )
+        return LLMResponse(content=strip_thinking_blocks(text), usage=usage, model=slot.model)
 
     def _convert_to_gemini_parts(self, content: Any) -> list[dict[str, Any]]:
         if isinstance(content, str):
@@ -577,24 +614,26 @@ class LLMRouter:
             "Content-Type": "application/json",
             **slot.extra_headers,
         }
-        async with self._build_client(slot.timeout_sec, endpoint) as client:
-            r = await client.post(endpoint, headers=headers, json=payload)
-            if r.status_code >= 400:
-                raise _classify_http_error(r.status_code, r.text)
-            data = r.json()
-            blocks = data.get("content") or []
-            text = "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
-            u = data.get("usage") or {}
-            prompt_t = int(u.get("input_tokens") or 0)
-            comp_t = int(u.get("output_tokens") or 0)
-            cached_t = int(u.get("cache_read_input_tokens") or 0)
-            usage = LLMUsage(
-                prompt_tokens=prompt_t,
-                completion_tokens=comp_t,
-                cached_tokens=cached_t,
-                estimated_cost_usd=_estimate_cost_usd(slot.model, prompt_t, comp_t, cached_t),
-            )
-            return LLMResponse(content=strip_thinking_blocks(text), usage=usage, model=slot.model)
+        client = self._get_client(endpoint)
+        r = await client.post(
+            endpoint, headers=headers, json=payload, timeout=httpx.Timeout(slot.timeout_sec, connect=15.0)
+        )
+        if r.status_code >= 400:
+            raise _classify_http_error(r.status_code, r.text)
+        data = self._parse_json_response(r)
+        blocks = data.get("content") or []
+        text = "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+        u = data.get("usage") or {}
+        prompt_t = int(u.get("input_tokens") or 0)
+        comp_t = int(u.get("output_tokens") or 0)
+        cached_t = int(u.get("cache_read_input_tokens") or 0)
+        usage = LLMUsage(
+            prompt_tokens=prompt_t,
+            completion_tokens=comp_t,
+            cached_tokens=cached_t,
+            estimated_cost_usd=_estimate_cost_usd(slot.model, prompt_t, comp_t, cached_t),
+        )
+        return LLMResponse(content=strip_thinking_blocks(text), usage=usage, model=slot.model)
 
     def _convert_to_anthropic_content(self, content: Any) -> Any:
         if isinstance(content, str):

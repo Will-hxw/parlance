@@ -69,7 +69,7 @@ interface MeetingStoreState {
   createAndSelectMeeting: () => Promise<Meeting>;
   deleteMeetingById: (id: string) => Promise<void>;
   applySnapshot: (snap: MeetingSnapshot) => void;
-  handleWsEvent: (evt: Record<string, unknown>) => void;
+  handleWsEvent: (evt: Record<string, unknown>, sourceMeetingId?: string) => void;
   setWsConnected: (connected: boolean) => void;
   setSettings: (settings: AppSettings) => void;
   setMeeting: (m: Meeting) => void;
@@ -91,6 +91,10 @@ interface MeetingStoreState {
   pushToast: (level: 'info' | 'warning' | 'error', message: string) => void;
   dismissToast: (id: string) => void;
 }
+
+let _initPromise: Promise<void> | null = null;
+let _selectSeq = 0;
+let _highlightTimer: number | null = null;
 
 export const useMeetingStore = create<MeetingStoreState>((set, get) => ({
   meetings: [],
@@ -129,32 +133,37 @@ export const useMeetingStore = create<MeetingStoreState>((set, get) => ({
   toasts: [],
 
   initApp: async () => {
-    try {
-      const [settingsRes, devicesRes, listRes] = await Promise.all([
-        api.getSettings(),
-        api.listAudioDevices(),
-        api.listMeetings(),
-      ]);
-      document.documentElement.setAttribute('data-theme', settingsRes.settings.theme || 'paper');
-      set({
-        settings: settingsRes.settings,
-        llmPresets: settingsRes.llm_presets,
-        sttPresets: settingsRes.stt_presets,
-        audioDevices: devicesRes,
-        meetings: listRes.meetings,
-      });
+    if (_initPromise) return _initPromise;
+    _initPromise = (async () => {
+      try {
+        const [settingsRes, devicesRes, listRes] = await Promise.all([
+          api.getSettings(),
+          api.listAudioDevices(),
+          api.listMeetings(),
+        ]);
+        document.documentElement.setAttribute('data-theme', settingsRes.settings.theme || 'paper');
+        set({
+          settings: settingsRes.settings,
+          llmPresets: settingsRes.llm_presets,
+          sttPresets: settingsRes.stt_presets,
+          audioDevices: devicesRes,
+          meetings: listRes.meetings,
+        });
 
-      const savedId = window.localStorage.getItem('meeting_ai_active_id');
-      const target =
-        listRes.meetings.find((m) => m.id === savedId) || listRes.meetings[0] || null;
-      if (target) {
-        await get().selectMeeting(target.id);
-      } else {
-        await get().createAndSelectMeeting();
+        const savedId = window.localStorage.getItem('meeting_ai_active_id');
+        const target =
+          listRes.meetings.find((m) => m.id === savedId) || listRes.meetings[0] || null;
+        if (target) {
+          await get().selectMeeting(target.id);
+        } else {
+          await get().createAndSelectMeeting();
+        }
+      } catch (err) {
+        _initPromise = null;
+        get().pushToast('error', `初始化失败：${(err as Error).message}`);
       }
-    } catch (err) {
-      get().pushToast('error', `初始化失败：${(err as Error).message}`);
-    }
+    })();
+    return _initPromise;
   },
 
   refreshMeetings: async () => {
@@ -168,7 +177,13 @@ export const useMeetingStore = create<MeetingStoreState>((set, get) => ({
   },
 
   selectMeeting: async (id: string) => {
+    const seq = ++_selectSeq;
+    if (get().activeMeetingId && get().activeMeetingId !== id) {
+      // Immediately clear live drafts/meters so stale text never flashes while loading target meeting
+      set({ drafts: {}, micLevel: 0, systemLevel: 0 });
+    }
     const snap = await api.getSnapshot(id);
+    if (seq !== _selectSeq) return; // stale response from an earlier click
     window.localStorage.setItem('meeting_ai_active_id', id);
     get().applySnapshot(snap);
   },
@@ -198,46 +213,81 @@ export const useMeetingStore = create<MeetingStoreState>((set, get) => ({
   },
 
   applySnapshot: (snap: MeetingSnapshot) => {
-    set({
+    const prevId = get().activeMeetingId;
+    const switched = prevId !== snap.meeting.id;
+    set((s) => ({
       activeMeetingId: snap.meeting.id,
       meeting: snap.meeting,
       speakers: snap.speakers,
       utterances: snap.utterances,
-      drafts: {},
+      drafts: switched ? {} : s.drafts,
       docs: snap.docs,
       glossary: snap.glossary,
       advisorCards: snap.advisor_cards,
       latestDigest: snap.latest_digest,
       chatMessages: snap.chat_messages,
       recordingSec: snap.meeting.duration_sec || 0,
-      quotedUtteranceId: null,
-    });
+      quotedUtteranceId: switched ? null : s.quotedUtteranceId,
+      ...(switched
+        ? {
+            micLevel: 0,
+            systemLevel: 0,
+            sttStatus: {},
+            sttDetail: '',
+            cacheHitRate: 0,
+            highlightedUtteranceId: null,
+          }
+        : {}),
+    }));
   },
 
-  handleWsEvent: (evt: Record<string, unknown>) => {
+  handleWsEvent: (evt: Record<string, unknown>, sourceMeetingId?: string) => {
+    const activeId = get().activeMeetingId;
+    if (sourceMeetingId && activeId && sourceMeetingId !== activeId) {
+      return;
+    }
+    const payloadMeetingId = typeof evt.meeting_id === 'string' ? evt.meeting_id : '';
+    if (payloadMeetingId && activeId && payloadMeetingId !== activeId) {
+      return;
+    }
     const type = String(evt.type || '');
     switch (type) {
       case 'state_sync':
         if (evt.snapshot) {
-          get().applySnapshot(evt.snapshot as MeetingSnapshot);
+          const snap = evt.snapshot as MeetingSnapshot;
+          if (!activeId || snap.meeting?.id === activeId) {
+            get().applySnapshot(snap);
+          }
         }
         break;
       case 'meeting_updated':
         if (evt.meeting) {
           const m = evt.meeting as Meeting;
           set((s) => ({
-            meeting: m,
+            meeting: s.activeMeetingId === m.id ? m : s.meeting,
             meetings: s.meetings.map((x) => (x.id === m.id ? { ...x, ...m } : x)),
           }));
         }
         break;
-      case 'audio_levels':
+      case 'audio_levels': {
+        const nextMic = Number(evt.mic_level || 0);
+        const nextSys = Number(evt.system_level || 0);
+        const cur = get();
+        const nextSec = Number(evt.recording_sec ?? cur.recordingSec);
+        if (
+          cur.micLevel === nextMic &&
+          cur.systemLevel === nextSys &&
+          cur.recordingSec === nextSec
+        ) {
+          return;
+        }
         set({
-          micLevel: Number(evt.mic_level || 0),
-          systemLevel: Number(evt.system_level || 0),
-          recordingSec: Number(evt.recording_sec ?? get().recordingSec),
+          micLevel: nextMic,
+          systemLevel: nextSys,
+          recordingSec: nextSec,
         });
         break;
+      }
       case 'connection_status':
         set({
           sttStatus: (evt.channels as Record<string, string>) || {},
@@ -315,12 +365,13 @@ export const useMeetingStore = create<MeetingStoreState>((set, get) => ({
   },
   setMeeting: (meeting) =>
     set((s) => ({
-      meeting,
+      meeting: s.activeMeetingId === meeting.id ? meeting : s.meeting,
       meetings: s.meetings.map((x) => (x.id === meeting.id ? { ...x, ...meeting } : x)),
     })),
 
   upsertSpeaker: (sp) =>
     set((s) => {
+      if (s.activeMeetingId && sp.meeting_id && sp.meeting_id !== s.activeMeetingId) return s;
       const exists = s.speakers.some((x) => x.id === sp.id);
       return {
         speakers: exists
@@ -331,6 +382,7 @@ export const useMeetingStore = create<MeetingStoreState>((set, get) => ({
 
   upsertUtterance: (u) =>
     set((s) => {
+      if (s.activeMeetingId && u.meeting_id && u.meeting_id !== s.activeMeetingId) return s;
       const idx = s.utterances.findIndex((x) => x.id === u.id);
       if (idx >= 0) {
         const copy = s.utterances.slice();
@@ -345,12 +397,20 @@ export const useMeetingStore = create<MeetingStoreState>((set, get) => ({
   setGlossary: (glossary) => set({ glossary }),
   prependAdvisorCard: (card) =>
     set((s) => {
+      if (s.activeMeetingId && card.meeting_id && card.meeting_id !== s.activeMeetingId) return s;
       if (s.advisorCards.some((c) => c.id === card.id)) return s;
       return { advisorCards: [card, ...s.advisorCards] };
     }),
-  setLatestDigest: (latestDigest) => set({ latestDigest }),
+  setLatestDigest: (latestDigest) =>
+    set((s) => {
+      if (s.activeMeetingId && latestDigest.meeting_id && latestDigest.meeting_id !== s.activeMeetingId) {
+        return s;
+      }
+      return { latestDigest };
+    }),
   appendChatMessage: (msg) =>
     set((s) => {
+      if (s.activeMeetingId && msg.meeting_id && msg.meeting_id !== s.activeMeetingId) return s;
       if (s.chatMessages.some((m) => m.id === msg.id)) return s;
       return { chatMessages: [...s.chatMessages, msg] };
     }),
@@ -364,9 +424,14 @@ export const useMeetingStore = create<MeetingStoreState>((set, get) => ({
       };
     }),
   highlightUtterance: (id) => {
+    if (_highlightTimer !== null) {
+      clearTimeout(_highlightTimer);
+      _highlightTimer = null;
+    }
     set({ highlightedUtteranceId: id });
     if (id) {
-      window.setTimeout(() => {
+      _highlightTimer = window.setTimeout(() => {
+        _highlightTimer = null;
         if (get().highlightedUtteranceId === id) {
           set({ highlightedUtteranceId: null });
         }

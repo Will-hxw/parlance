@@ -424,17 +424,62 @@ class MeetingReviewer:
         # Mix and encode full audio in worker thread so event loop stays responsive
         audio_result = await asyncio.to_thread(export_meeting_audio, self.repo, meeting_id, prefer_mp3=True)
 
+        # Fetch full snapshot once instead of 5 redundant full-table DB reads
+        snap = self.repo.get_meeting_snapshot(meeting_id)
+        if not snap:
+            raise ValueError("会议不存在")
+
+        zip_path, zip_name = await asyncio.to_thread(
+            self._build_archive_zip_file_sync, snap, audio_result
+        )
+        try:
+            return zip_path.read_bytes(), zip_name
+        finally:
+            zip_path.unlink(missing_ok=True)
+
+    async def export_archive_zip_file(
+        self, meeting_id: str, *, ensure_ai_summary: bool = True
+    ) -> tuple[Path, str]:
+        """Stream-friendly ZIP archive builder writing to a temporary file off the event loop."""
+        m = self.repo.get_meeting(meeting_id)
+        if not m:
+            raise ValueError("会议不存在")
+
+        if ensure_ai_summary and not (m.get("review_markdown") or "").strip():
+            has_content = bool(self.repo.list_utterances(meeting_id) or self.repo.list_chat_messages(meeting_id))
+            slot = self.llm_router.get_slot("llm_advisor")
+            if has_content and slot.api_key.strip():
+                await self.generate_review(meeting_id)
+
+        audio_result = await asyncio.to_thread(export_meeting_audio, self.repo, meeting_id, prefer_mp3=True)
+        snap = self.repo.get_meeting_snapshot(meeting_id)
+        if not snap:
+            raise ValueError("会议不存在")
+
+        return await asyncio.to_thread(self._build_archive_zip_file_sync, snap, audio_result)
+
+    def _build_archive_zip_file_sync(
+        self, snap: dict[str, Any], audio_result: tuple[bytes, str, str] | None
+    ) -> tuple[Path, str]:
+        import tempfile
+        from app.config import UPLOADS_DIR
+
+        m = snap["meeting"]
+        meeting_id = m["id"]
         summary_md = self.build_summary_report_md(meeting_id)
         transcript_md = self.build_bilingual_transcript_md(meeting_id)
         info_md = self.build_meeting_info_and_glossary_md(meeting_id)
-        backup_json = self.export_json(meeting_id)
-        snap = self.repo.get_meeting_snapshot(meeting_id) or {}
+        backup_json = json.dumps(snap, ensure_ascii=False, indent=2)
 
         safe_title = _safe_filename(m.get("title") or "meeting")
         root_folder = f"{safe_title}_会议档案"
+        uploads_root = UPLOADS_DIR.resolve()
 
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        tf = tempfile.NamedTemporaryFile(suffix=".zip", delete=False)
+        tmp_zip_path = Path(tf.name)
+        tf.close()
+
+        with zipfile.ZipFile(tmp_zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.writestr(f"{root_folder}/01_完整会议总结报告.md", summary_md.encode("utf-8"))
             zf.writestr(f"{root_folder}/02_完整双语实录.md", transcript_md.encode("utf-8"))
             zf.writestr(f"{root_folder}/03_会议信息与术语表.md", info_md.encode("utf-8"))
@@ -447,7 +492,6 @@ class MeetingReviewer:
                     compress_type=zipfile.ZIP_STORED if ext == "mp3" else zipfile.ZIP_DEFLATED,
                 )
 
-            # Pack all uploaded background documents & pasted chat screenshots
             used_names: set[str] = set()
 
             def _unique_asset_name(raw_name: str) -> str:
@@ -464,21 +508,27 @@ class MeetingReviewer:
                 used_names.add(final)
                 return final
 
+            def _safe_pack_file(raw_path: str, display_name: str) -> None:
+                if not raw_path:
+                    return
+                try:
+                    fp = Path(raw_path).resolve()
+                    if fp.is_relative_to(uploads_root) and fp.is_file():
+                        arc = f"{root_folder}/05_背景文档与截图/{_unique_asset_name(display_name or fp.name)}"
+                        zf.write(fp, arcname=arc)
+                except Exception:
+                    pass
+
             for doc in snap.get("docs") or []:
-                fp = Path(doc.get("file_path") or "")
-                if fp.is_file():
-                    arc = f"{root_folder}/05_背景文档与截图/{_unique_asset_name(doc.get('filename') or fp.name)}"
-                    zf.write(fp, arcname=arc)
+                _safe_pack_file(doc.get("file_path") or "", doc.get("filename") or "")
 
             for msg in snap.get("chat_messages") or []:
-                ip = Path(msg.get("image_path") or "")
-                if ip.is_file():
-                    arc = f"{root_folder}/05_背景文档与截图/{_unique_asset_name(ip.name)}"
-                    zf.write(ip, arcname=arc)
+                ip = msg.get("image_path") or ""
+                _safe_pack_file(ip, Path(ip).name if ip else "")
 
             zf.writestr(f"{root_folder}/06_原始数据备份.json", backup_json.encode("utf-8"))
 
-        return buf.getvalue(), f"{safe_title}_会议档案.zip"
+        return tmp_zip_path, f"{safe_title}_会议档案.zip"
 
     def export_markdown(self, meeting_id: str) -> str:
         """Combined single-file Markdown export (Summary + Info/Glossary + Full Bilingual Transcript)."""

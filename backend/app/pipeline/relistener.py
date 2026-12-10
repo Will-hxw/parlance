@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 import tempfile
@@ -60,7 +61,8 @@ class AudioRelistener:
         if not utt:
             raise ValueError("未找到该条发言记录")
 
-        wav_bytes = slice_meeting_audio_wav(
+        wav_bytes = await asyncio.to_thread(
+            slice_meeting_audio_wav,
             self.repo,
             meeting_id=meeting_id,
             channel=utt["channel"],
@@ -126,7 +128,8 @@ class AudioRelistener:
             status="refined",
             error_message="",
         )
-        assert updated is not None
+        if updated is None:
+            raise ValueError("发言记录已不存在")
         await self.broadcast(meeting_id, {"type": "utterance_updated", "utterance": updated})
         await self.broadcast(
             meeting_id, {"type": "cost_updated", "estimated_cost_usd": round(total_cost, 5)}
@@ -146,15 +149,17 @@ class AudioRelistener:
                     status="refined",
                     error_message="",
                 )
-                assert updated is not None
+                if updated is None:
+                    raise ValueError("发言记录已不存在")
                 await self.broadcast(meeting_id, {"type": "utterance_updated", "utterance": updated})
                 return updated
             raise RuntimeError(
                 "尚未配置槽位 4（原生音频模型，如千问 qwen3.5-omni-plus 或 Gemini Flash），且未配置 Soniox Key 作为降级重识兜底。请在设置中心配置其一。"
             )
 
-        # Wider +-3s audio clip for async model broader acoustic context
-        wider_wav = slice_meeting_audio_wav(
+        # Wider +-2.5s audio clip for async model broader acoustic context
+        wider_wav = await asyncio.to_thread(
+            slice_meeting_audio_wav,
             self.repo,
             meeting_id=meeting_id,
             channel=utt["channel"],
@@ -205,10 +210,11 @@ class AudioRelistener:
             parsed, resp = await self.llm_router.complete_structured(
                 "llm_refine", messages, RefineOutputSchema
             )
-            self.repo.add_meeting_cost(meeting_id, resp.usage.estimated_cost_usd)
+            total_cost = self.repo.add_meeting_cost(meeting_id, resp.usage.estimated_cost_usd)
             final_orig = parsed.corrected_original.strip()
             final_trans = parsed.semantic_translation.strip()
         else:
+            total_cost = None
             final_orig = re_text
             final_trans = utt.get("semantic_translation") or ""
 
@@ -223,8 +229,13 @@ class AudioRelistener:
             status="refined",
             error_message="",
         )
-        assert updated is not None
+        if updated is None:
+            raise ValueError("发言记录已不存在")
         await self.broadcast(meeting_id, {"type": "utterance_updated", "utterance": updated})
+        if total_cost is not None:
+            await self.broadcast(
+                meeting_id, {"type": "cost_updated", "estimated_cost_usd": round(total_cost, 5)}
+            )
         return updated
 
     def _format_neighbors(self, meeting_id: str, seq_no: int) -> str:

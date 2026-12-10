@@ -207,6 +207,7 @@ export interface AppSettings {
     coalesce_max_chars: number;
     coalesce_max_duration_sec: number;
     refine_concurrency: number;
+    refine_thinking?: boolean;
     advisor_auto_push: boolean;
     advisor_min_words: number;
     advisor_cooldown_sec: number;

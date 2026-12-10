@@ -12,6 +12,7 @@ from typing import Any
 _SECRET_PATTERNS = [
     re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]{10,}", re.IGNORECASE),
     re.compile(r"(sk-[A-Za-z0-9_\-]{6})[A-Za-z0-9_\-]{6,}"),
+    re.compile(r"(snx_proj_[A-Za-z0-9_\-]{6})[A-Za-z0-9._\-]{8,}"),
     re.compile(r"(AIza[A-Za-z0-9_\-]{6})[A-Za-z0-9_\-]{10,}"),
     re.compile(r'("api_key"\s*:\s*")[^"]{8,}(")'),
 ]
@@ -79,15 +80,38 @@ class _BusLoggingHandler(logging.Handler):
             pass
 
 
+class RedactSecretsFilter(logging.Filter):
+    """Sanitize any leaked API keys before writing to console or rotating log files."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            rendered = record.getMessage()
+            redacted = redact_secrets(rendered)
+            if redacted != rendered:
+                record.msg = redacted
+                record.args = ()
+        except Exception:
+            pass
+        return True
+
+
 def setup_logging() -> None:
     root = logging.getLogger("meeting_ai")
     if root.handlers:
         return
     root.setLevel(logging.INFO)
+    redact_filter = RedactSecretsFilter()
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
-    stream = logging.StreamHandler()
-    stream.setFormatter(fmt)
-    root.addHandler(stream)
+
+    # Avoid double-writing to parlance.log when desktop_entry already attaches a RotatingFileHandler on root
+    if not logging.getLogger().handlers:
+        stream = logging.StreamHandler()
+        stream.setFormatter(fmt)
+        stream.addFilter(redact_filter)
+        root.addHandler(stream)
+    else:
+        for h in logging.getLogger().handlers:
+            h.addFilter(redact_filter)
 
     bus_handler = _BusLoggingHandler()
     bus_handler.setFormatter(logging.Formatter("%(message)s"))

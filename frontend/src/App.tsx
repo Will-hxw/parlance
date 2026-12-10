@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { MeetingWebSocketClient } from './api/client';
 import { AdvisorPanel } from './components/AdvisorPanel';
 import { ChatColumn } from './components/ChatColumn';
@@ -11,6 +12,26 @@ import { SettingsModal } from './components/SettingsModal';
 import { TimelinePanel } from './components/TimelinePanel';
 import { TopBar } from './components/TopBar';
 import { useMeetingStore } from './stores/meetingStore';
+
+interface SplitWidths {
+  col1: number;
+  col2: number;
+  twoLeft: number;
+}
+
+function loadInitialWidths(): SplitWidths {
+  const c1Raw = Number(window.localStorage.getItem('meeting_ai_col1'));
+  const c2Raw = Number(window.localStorage.getItem('meeting_ai_col2'));
+  const twoRaw = Number(window.localStorage.getItem('meeting_ai_two_col'));
+  let col1 = c1Raw >= 30 && c1Raw <= 56 ? c1Raw : 43;
+  let col2 = c2Raw >= 22 && c2Raw <= 46 ? c2Raw : 30;
+  if (col1 + col2 > 78) {
+    col2 = Math.max(22, 78 - col1);
+    if (col1 + col2 > 78) col1 = 78 - col2;
+  }
+  const twoLeft = twoRaw >= 40 && twoRaw <= 74 ? twoRaw : 58;
+  return { col1, col2, twoLeft };
+}
 
 export default function App() {
   const {
@@ -24,32 +45,28 @@ export default function App() {
     handleWsEvent,
     setWsConnected,
     dismissToast,
-  } = useMeetingStore();
+  } = useMeetingStore(
+    useShallow((s) => ({
+      activeMeetingId: s.activeMeetingId,
+      showHistory: s.showHistory,
+      showChatColumn: s.showChatColumn,
+      showContextDrawer: s.showContextDrawer,
+      showSettings: s.showSettings,
+      toasts: s.toasts,
+      initApp: s.initApp,
+      handleWsEvent: s.handleWsEvent,
+      setWsConnected: s.setWsConnected,
+      dismissToast: s.dismissToast,
+    }))
+  );
 
-  // Three-column widths (Timeline / Advisor / Chat) persisted in localStorage
-  const [col1Pct, setCol1Pct] = useState(() => {
-    const v = Number(window.localStorage.getItem('meeting_ai_col1'));
-    return v >= 30 && v <= 56 ? v : 43;
-  });
-  const [col2Pct, setCol2Pct] = useState(() => {
-    const v = Number(window.localStorage.getItem('meeting_ai_col2'));
-    return v >= 22 && v <= 46 ? v : 30;
-  });
-  // Two-column width when Chat column is collapsed
-  const [twoColLeftPct, setTwoColLeftPct] = useState(() => {
-    const v = Number(window.localStorage.getItem('meeting_ai_two_col'));
-    return v >= 40 && v <= 74 ? v : 58;
-  });
+  const [widths, setWidths] = useState<SplitWidths>(loadInitialWidths);
+  const widthsRef = useRef<SplitWidths>(widths);
+  widthsRef.current = widths;
 
   const draggingRef = useRef<null | 'd1' | 'd2' | 'two'>(null);
   const mainContainerRef = useRef<HTMLDivElement>(null);
   const wsRef = useRef<MeetingWebSocketClient | null>(null);
-
-  useEffect(() => {
-    window.localStorage.setItem('meeting_ai_col1', String(Math.round(col1Pct * 10) / 10));
-    window.localStorage.setItem('meeting_ai_col2', String(Math.round(col2Pct * 10) / 10));
-    window.localStorage.setItem('meeting_ai_two_col', String(Math.round(twoColLeftPct * 10) / 10));
-  }, [col1Pct, col2Pct, twoColLeftPct]);
 
   useEffect(() => {
     initApp();
@@ -67,43 +84,66 @@ export default function App() {
   }, [activeMeetingId, handleWsEvent, setWsConnected]);
 
   useEffect(() => {
+    const persistWidths = () => {
+      const cur = widthsRef.current;
+      window.localStorage.setItem('meeting_ai_col1', String(Math.round(cur.col1 * 10) / 10));
+      window.localStorage.setItem('meeting_ai_col2', String(Math.round(cur.col2 * 10) / 10));
+      window.localStorage.setItem('meeting_ai_two_col', String(Math.round(cur.twoLeft * 10) / 10));
+    };
+
     const onMove = (e: MouseEvent) => {
       const mode = draggingRef.current;
       if (!mode || !mainContainerRef.current) return;
       const rect = mainContainerRef.current.getBoundingClientRect();
+      if (rect.width <= 0) return;
       const rawPct = ((e.clientX - rect.left) / rect.width) * 100;
 
-      if (mode === 'two') {
-        setTwoColLeftPct(Math.max(40, Math.min(74, rawPct)));
-      } else if (mode === 'd1') {
-        // Dragging divider between Col1 (Timeline) and Col2 (Advisor)
-        setCol1Pct((prevCol1) => {
-          const boundary2 = prevCol1 + col2Pct;
-          const nextCol1 = Math.max(30, Math.min(boundary2 - 22, rawPct));
-          setCol2Pct(boundary2 - nextCol1);
-          return nextCol1;
-        });
-      } else if (mode === 'd2') {
-        // Dragging divider between Col2 (Advisor) and Col3 (Chat)
-        const minBoundary2 = col1Pct + 22;
-        const maxBoundary2 = 78; // keep Col3 >= 22%
+      setWidths((prev) => {
+        if (mode === 'two') {
+          return { ...prev, twoLeft: Math.max(40, Math.min(74, rawPct)) };
+        }
+        if (mode === 'd1') {
+          const boundary2 = Math.min(78, prev.col1 + prev.col2);
+          const nextCol1 = Math.max(30, Math.min(56, Math.min(boundary2 - 22, rawPct)));
+          const nextCol2 = Math.max(22, boundary2 - nextCol1);
+          return { ...prev, col1: nextCol1, col2: nextCol2 };
+        }
+        // mode === 'd2': keep Col2 >= 22% and Col3 >= 22% (boundary2 <= 78%)
+        const minBoundary2 = prev.col1 + 22;
+        const maxBoundary2 = 78;
         const nextBoundary2 = Math.max(minBoundary2, Math.min(maxBoundary2, rawPct));
-        setCol2Pct(nextBoundary2 - col1Pct);
-      }
+        return { ...prev, col2: Math.max(22, nextBoundary2 - prev.col1) };
+      });
     };
-    const onUp = () => {
+
+    const finishDrag = () => {
+      if (!draggingRef.current) return;
       draggingRef.current = null;
       document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      persistWidths();
     };
+
     window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    window.addEventListener('mouseup', finishDrag);
+    window.addEventListener('blur', finishDrag);
     return () => {
       window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('mouseup', finishDrag);
+      window.removeEventListener('blur', finishDrag);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
     };
-  }, [col1Pct, col2Pct]);
+  }, []);
 
-  const col3Pct = Math.max(20, 100 - col1Pct - col2Pct);
+  const startDrag = (mode: 'd1' | 'd2' | 'two') => {
+    draggingRef.current = mode;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+  };
+
+  const col3Pct = Math.max(22, 100 - widths.col1 - widths.col2);
+  const meetingKey = activeMeetingId || 'empty';
 
   return (
     <div
@@ -122,17 +162,14 @@ export default function App() {
         <main ref={mainContainerRef} className="flex min-w-0 flex-1 overflow-hidden">
           {showChatColumn ? (
             <>
-              <div style={{ width: `${col1Pct}%` }} className="h-full min-w-0">
+              <div style={{ width: `${widths.col1}%` }} className="h-full min-w-0">
                 <ErrorBoundary name="时间线">
-                  <TimelinePanel />
+                  <TimelinePanel key={meetingKey} />
                 </ErrorBoundary>
               </div>
 
               <div
-                onMouseDown={() => {
-                  draggingRef.current = 'd1';
-                  document.body.style.cursor = 'col-resize';
-                }}
+                onMouseDown={() => startDrag('d1')}
                 className="group relative z-10 -mx-[2px] flex w-[5px] shrink-0 cursor-col-resize justify-center"
               >
                 <div
@@ -141,17 +178,14 @@ export default function App() {
                 />
               </div>
 
-              <div style={{ width: `${col2Pct}%` }} className="h-full min-w-0">
+              <div style={{ width: `${widths.col2}%` }} className="h-full min-w-0">
                 <ErrorBoundary name="参谋">
-                  <AdvisorPanel />
+                  <AdvisorPanel key={meetingKey} />
                 </ErrorBoundary>
               </div>
 
               <div
-                onMouseDown={() => {
-                  draggingRef.current = 'd2';
-                  document.body.style.cursor = 'col-resize';
-                }}
+                onMouseDown={() => startDrag('d2')}
                 className="group relative z-10 -mx-[2px] flex w-[5px] shrink-0 cursor-col-resize justify-center"
               >
                 <div
@@ -162,23 +196,20 @@ export default function App() {
 
               <div style={{ width: `${col3Pct}%` }} className="h-full min-w-0">
                 <ErrorBoundary name="对话">
-                  <ChatColumn />
+                  <ChatColumn key={meetingKey} />
                 </ErrorBoundary>
               </div>
             </>
           ) : (
             <>
-              <div style={{ width: `${twoColLeftPct}%` }} className="h-full min-w-0">
+              <div style={{ width: `${widths.twoLeft}%` }} className="h-full min-w-0">
                 <ErrorBoundary name="时间线">
-                  <TimelinePanel />
+                  <TimelinePanel key={meetingKey} />
                 </ErrorBoundary>
               </div>
 
               <div
-                onMouseDown={() => {
-                  draggingRef.current = 'two';
-                  document.body.style.cursor = 'col-resize';
-                }}
+                onMouseDown={() => startDrag('two')}
                 className="group relative z-10 -mx-[2px] flex w-[5px] shrink-0 cursor-col-resize justify-center"
               >
                 <div
@@ -187,9 +218,9 @@ export default function App() {
                 />
               </div>
 
-              <div style={{ width: `${100 - twoColLeftPct}%` }} className="h-full min-w-0">
+              <div style={{ width: `${100 - widths.twoLeft}%` }} className="h-full min-w-0">
                 <ErrorBoundary name="参谋">
-                  <AdvisorPanel />
+                  <AdvisorPanel key={meetingKey} />
                 </ErrorBoundary>
               </div>
             </>
@@ -201,7 +232,7 @@ export default function App() {
 
       {showContextDrawer && (
         <ErrorBoundary name="资料">
-          <ContextDrawer />
+          <ContextDrawer key={meetingKey} />
         </ErrorBoundary>
       )}
       {showSettings && (

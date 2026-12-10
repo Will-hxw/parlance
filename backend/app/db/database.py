@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS utterances (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_utterances_meeting_seq ON utterances(meeting_id, seq_no);
+CREATE INDEX IF NOT EXISTS idx_utterances_speaker ON utterances(speaker_id);
 
 CREATE TABLE IF NOT EXISTS audio_segments (
     id TEXT PRIMARY KEY,
@@ -80,6 +81,7 @@ CREATE TABLE IF NOT EXISTS audio_segments (
     duration_ms INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_audio_segments_meeting_ch ON audio_segments(meeting_id, channel, segment_index);
 
 CREATE TABLE IF NOT EXISTS context_docs (
     id TEXT PRIMARY KEY,
@@ -95,6 +97,7 @@ CREATE TABLE IF NOT EXISTS context_docs (
     error_message TEXT DEFAULT '',
     created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_docs_meeting ON context_docs(meeting_id);
 
 CREATE TABLE IF NOT EXISTS context_chunks (
     id TEXT PRIMARY KEY,
@@ -105,6 +108,7 @@ CREATE TABLE IF NOT EXISTS context_chunks (
     content TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_chunks_meeting ON context_chunks(meeting_id);
+CREATE INDEX IF NOT EXISTS idx_chunks_doc ON context_chunks(doc_id);
 
 CREATE TABLE IF NOT EXISTS glossary_terms (
     id TEXT PRIMARY KEY,
@@ -116,6 +120,7 @@ CREATE TABLE IF NOT EXISTS glossary_terms (
     enabled INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_glossary_meeting ON glossary_terms(meeting_id);
 
 CREATE TABLE IF NOT EXISTS advisor_cards (
     id TEXT PRIMARY KEY,
@@ -126,8 +131,12 @@ CREATE TABLE IF NOT EXISTS advisor_cards (
     insight_zh TEXT NOT NULL,
     questions_json TEXT NOT NULL,
     perspective_zh TEXT DEFAULT '',
+    range_start_ms INTEGER,
+    range_end_ms INTEGER,
+    last_utterance_seq INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_advisor_meeting_created ON advisor_cards(meeting_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS live_digests (
     id TEXT PRIMARY KEY,
@@ -141,6 +150,7 @@ CREATE TABLE IF NOT EXISTS live_digests (
     action_items_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_digests_meeting_ver ON live_digests(meeting_id, version DESC);
 
 CREATE TABLE IF NOT EXISTS chat_messages (
     id TEXT PRIMARY KEY,
@@ -151,6 +161,7 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     quoted_utterance_id TEXT DEFAULT '',
     created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_chat_meeting_created ON chat_messages(meeting_id, created_at ASC);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS utterances_fts USING fts5(
     utterance_id UNINDEXED,
@@ -185,15 +196,27 @@ class Database:
     def _open_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000;")
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
-        conn.execute("PRAGMA busy_timeout=5000;")
         return conn
 
     def init_schema(self) -> None:
         with self._lock:
             self._conn.executescript(SCHEMA_SQL)
+            # Idempotent migration for pre-existing databases lacking persisted advisor range columns
+            existing_cols = {
+                r[1] for r in self._conn.execute("PRAGMA table_info(advisor_cards)").fetchall()
+            }
+            if "range_start_ms" not in existing_cols:
+                self._conn.execute("ALTER TABLE advisor_cards ADD COLUMN range_start_ms INTEGER")
+            if "range_end_ms" not in existing_cols:
+                self._conn.execute("ALTER TABLE advisor_cards ADD COLUMN range_end_ms INTEGER")
+            if "last_utterance_seq" not in existing_cols:
+                self._conn.execute(
+                    "ALTER TABLE advisor_cards ADD COLUMN last_utterance_seq INTEGER NOT NULL DEFAULT 0"
+                )
             self._conn.commit()
 
     @contextmanager

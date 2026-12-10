@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import re
 from pathlib import Path
@@ -92,7 +93,11 @@ async def api_paste_image(meeting_id: str, req: PasteImageReq):
     raw_b64 = req.data_uri.split(";base64,", 1)[-1]
     try:
         raw_bytes = base64.b64decode(raw_b64)
-        main_path, thumb_path, data_uri = save_and_resize_image(raw_bytes, meeting_id, req.filename)
+        if len(raw_bytes) > 15 * 1024 * 1024:
+            raise ValueError("单张图片大小不能超过 15MB")
+        main_path, thumb_path, data_uri = await asyncio.to_thread(
+            save_and_resize_image, raw_bytes, meeting_id, req.filename
+        )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"图片处理失败：{exc}")
 
@@ -128,15 +133,29 @@ async def api_paste_image(meeting_id: str, req: PasteImageReq):
 @router.get("/uploads/{file_subpath:path}")
 def api_serve_upload(file_subpath: str):
     """Safely serve locally uploaded thumbnails & pasted screenshots."""
-    full = (UPLOADS_DIR / file_subpath).resolve()
-    if not str(full).startswith(str(UPLOADS_DIR.resolve())) or not full.exists():
+    base = UPLOADS_DIR.resolve()
+    full = (base / file_subpath).resolve()
+    if not full.is_relative_to(base) or not full.is_file():
         raise HTTPException(status_code=404, detail="文件不存在")
     return FileResponse(full)
 
 
 @router.delete("/docs/{doc_id}")
 def api_delete_doc(doc_id: str):
-    get_container().repo.delete_doc(doc_id)
+    c = get_container()
+    doc = c.repo.get_doc(doc_id) if hasattr(c.repo, "get_doc") else None
+    c.repo.delete_doc(doc_id)
+    if doc:
+        base = UPLOADS_DIR.resolve()
+        for key in ("file_path", "thumb_path"):
+            p_str = doc.get(key) or ""
+            if p_str:
+                try:
+                    fp = Path(p_str).resolve()
+                    if fp.is_relative_to(base) and fp.is_file():
+                        fp.unlink(missing_ok=True)
+                except Exception:
+                    pass
     return {"ok": True}
 
 
@@ -184,6 +203,8 @@ async def api_extract_context(meeting_id: str):
 @router.post("/meetings/{meeting_id}/context/apply-extracted")
 async def api_apply_extracted_context(meeting_id: str, req: ApplyExtractedContextReq):
     c = get_container()
+    if not c.repo.get_meeting(meeting_id):
+        raise HTTPException(status_code=404, detail="会议不存在")
     m = c.repo.update_meeting(
         meeting_id,
         background_summary=req.background_summary.strip(),
@@ -217,7 +238,10 @@ def api_list_glossary(meeting_id: str):
 def api_add_glossary(meeting_id: str, req: AddGlossaryReq):
     if not req.source_term.strip():
         raise HTTPException(status_code=400, detail="术语原文不能为空")
-    term = get_container().repo.add_glossary_term(
+    repo = get_container().repo
+    if not repo.get_meeting(meeting_id):
+        raise HTTPException(status_code=404, detail="会议不存在")
+    term = repo.add_glossary_term(
         meeting_id, req.source_term, req.target_term, req.note, source="manual"
     )
     return {"term": term}
@@ -227,6 +251,8 @@ def api_add_glossary(meeting_id: str, req: AddGlossaryReq):
 def api_batch_add_glossary(meeting_id: str, req: BatchGlossaryReq):
     """Parse pasted lines like 'LoRA | 低秩微调 | 参数高效微调' or 'LoRA=低秩微调'."""
     repo = get_container().repo
+    if not repo.get_meeting(meeting_id):
+        raise HTTPException(status_code=404, detail="会议不存在")
     added = []
     for raw_line in req.raw_lines.splitlines():
         line = raw_line.strip()

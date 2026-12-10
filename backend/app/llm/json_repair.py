@@ -23,26 +23,20 @@ def strip_thinking_blocks(text: str) -> str:
     # Handle unclosed <think> tag if model truncated before closing
     if "<think>" in cleaned.lower() and "</think>" not in cleaned.lower():
         idx = cleaned.lower().find("<think>")
-        before = cleaned[:idx].strip()
-        if before:
-            return before
+        return cleaned[:idx].strip()
     return cleaned
 
 
 def _extract_balanced_json(text: str) -> str | None:
-    """Find the first balanced JSON object or array in arbitrary prose."""
-    start_idx = -1
-    open_ch = ""
-    close_ch = ""
-    for i, ch in enumerate(text):
-        if ch == "{":
-            start_idx, open_ch, close_ch = i, "{", "}"
-            break
-        if ch == "[":
-            start_idx, open_ch, close_ch = i, "[", "]"
-            break
-    if start_idx == -1:
-        return None
+    """Find the first balanced JSON object (preferring '{' over '[') in arbitrary prose."""
+    start_idx = text.find("{")
+    if start_idx != -1:
+        open_ch, close_ch = "{", "}"
+    else:
+        start_idx = text.find("[")
+        if start_idx == -1:
+            return None
+        open_ch, close_ch = "[", "]"
 
     depth = 0
     in_string = False

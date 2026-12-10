@@ -15,6 +15,7 @@ import {
   Sun,
   Volume2,
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { api } from '../api/client';
 import { useMeetingStore } from '../stores/meetingStore';
 import type { AudioMode } from '../types/meeting';
@@ -49,18 +50,34 @@ function LevelPill({ level, active, label }: { level: number; active: boolean; l
   );
 }
 
+const LiveAudioMeters: React.FC<{ audioMode: AudioMode; isRecording: boolean }> = React.memo(
+  ({ audioMode, isRecording }) => {
+    const micLevel = useMeetingStore((s) => s.micLevel);
+    const systemLevel = useMeetingStore((s) => s.systemLevel);
+    return (
+      <>
+        {(audioMode === 'mic' || audioMode === 'dual') && (
+          <LevelPill level={micLevel} active={isRecording} label="麦" />
+        )}
+        {(audioMode === 'system' || audioMode === 'dual') && (
+          <LevelPill level={systemLevel} active={isRecording} label="系统" />
+        )}
+      </>
+    );
+  }
+);
+LiveAudioMeters.displayName = 'LiveAudioMeters';
+
 export const TopBar: React.FC = () => {
   const {
     meeting,
     settings,
     audioDevices,
-    micLevel,
-    systemLevel,
     sttStatus,
     sttDetail,
     wsConnected,
-    docs,
-    glossary,
+    docCount,
+    glossaryCount,
     showHistory,
     showChatColumn,
     showContextDrawer,
@@ -72,11 +89,34 @@ export const TopBar: React.FC = () => {
     setSettings,
     refreshAudioDevices,
     pushToast,
-  } = useMeetingStore();
+  } = useMeetingStore(
+    useShallow((s) => ({
+      meeting: s.meeting,
+      settings: s.settings,
+      audioDevices: s.audioDevices,
+      sttStatus: s.sttStatus,
+      sttDetail: s.sttDetail,
+      wsConnected: s.wsConnected,
+      docCount: s.docs.length,
+      glossaryCount: s.glossary.length,
+      showHistory: s.showHistory,
+      showChatColumn: s.showChatColumn,
+      showContextDrawer: s.showContextDrawer,
+      toggleHistory: s.toggleHistory,
+      toggleChatColumn: s.toggleChatColumn,
+      toggleContextDrawer: s.toggleContextDrawer,
+      toggleSettings: s.toggleSettings,
+      setMeeting: s.setMeeting,
+      setSettings: s.setSettings,
+      refreshAudioDevices: s.refreshAudioDevices,
+      pushToast: s.pushToast,
+    }))
+  );
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState('');
   const [showAudioPopover, setShowAudioPopover] = useState(false);
+  const [refreshingDevices, setRefreshingDevices] = useState(false);
   const [busyRecord, setBusyRecord] = useState(false);
   const [audioMode, setAudioMode] = useState<AudioMode>('dual');
   const [micIdx, setMicIdx] = useState<number | null>(null);
@@ -93,26 +133,58 @@ export const TopBar: React.FC = () => {
   }, [meeting?.id, meeting?.audio_mode, meeting?.echo_guard_enabled]);
 
   useEffect(() => {
-    if (audioDevices) {
-      setMicIdx((prev) => prev ?? settings?.audio.mic_device_index ?? audioDevices.default_mic_index);
-      setSysIdx((prev) => prev ?? settings?.audio.system_device_index ?? audioDevices.default_loopback_index);
-    }
+    if (!audioDevices) return;
+    setMicIdx((prev) => {
+      const valid = prev !== null && audioDevices.microphones.some((d) => d.index === prev);
+      if (valid) return prev;
+      const pref = settings?.audio.mic_device_index ?? null;
+      if (pref !== null && audioDevices.microphones.some((d) => d.index === pref)) return pref;
+      return audioDevices.default_mic_index;
+    });
+    setSysIdx((prev) => {
+      const valid = prev !== null && audioDevices.loopbacks.some((d) => d.index === prev);
+      if (valid) return prev;
+      const pref = settings?.audio.system_device_index ?? null;
+      if (pref !== null && audioDevices.loopbacks.some((d) => d.index === pref)) return pref;
+      return audioDevices.default_loopback_index;
+    });
   }, [audioDevices, settings]);
 
   useEffect(() => {
+    if (!showAudioPopover) return;
     const onDocClick = (e: MouseEvent) => {
       if (popRef.current && !popRef.current.contains(e.target as Node)) {
         setShowAudioPopover(false);
       }
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowAudioPopover(false);
+    };
     document.addEventListener('mousedown', onDocClick);
-    return () => document.removeEventListener('mousedown', onDocClick);
-  }, []);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [showAudioPopover]);
 
   if (!meeting) return null;
 
   const isRecording = meeting.status === 'recording';
   const isPaused = meeting.status === 'paused';
+  const audioLocked = isRecording || isPaused;
+
+  const handleRefreshDevices = async () => {
+    if (refreshingDevices) return;
+    setRefreshingDevices(true);
+    try {
+      await refreshAudioDevices();
+    } catch (err) {
+      pushToast('error', `刷新音频设备失败：${(err as Error).message}`);
+    } finally {
+      setRefreshingDevices(false);
+    }
+  };
 
   const commitTitle = async () => {
     setEditingTitle(false);
@@ -170,23 +242,27 @@ export const TopBar: React.FC = () => {
   };
 
   const handleToggleEcho = async (next: boolean) => {
+    const prev = echoGuard;
     setEchoGuard(next);
     try {
       await api.toggleEchoGuard(meeting.id, next);
-    } catch {
-      // ignore
+    } catch (err) {
+      setEchoGuard(prev);
+      pushToast('error', `切换防回声失败：${(err as Error).message}`);
     }
   };
 
   const handleToggleTheme = async () => {
     if (!settings) return;
+    const prev = settings;
     const nextTheme = settings.theme === 'dark' ? 'paper' : 'dark';
     const next = { ...settings, theme: nextTheme as 'paper' | 'dark' };
     setSettings(next);
     try {
       await api.saveSettings({ theme: nextTheme });
-    } catch {
-      // keep optimistic
+    } catch (err) {
+      setSettings(prev);
+      pushToast('error', `保存主题失败：${(err as Error).message}`);
     }
   };
 
@@ -206,7 +282,7 @@ export const TopBar: React.FC = () => {
     statusTitle = '已连接';
   }
 
-  const docTotal = docs.length + glossary.length;
+  const docTotal = docCount + glossaryCount;
 
   return (
     <header
@@ -237,6 +313,7 @@ export const TopBar: React.FC = () => {
             onChange={(e) => setTitleDraft(e.target.value)}
             onBlur={commitTitle}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === 'Enter') commitTitle();
               if (e.key === 'Escape') setEditingTitle(false);
             }}
@@ -327,11 +404,12 @@ export const TopBar: React.FC = () => {
               <div className="mb-3 flex items-center justify-between">
                 <span className="text-[13px] font-semibold">音频源</span>
                 <button
-                  onClick={() => refreshAudioDevices()}
+                  disabled={refreshingDevices}
+                  onClick={handleRefreshDevices}
                   className="tactile rounded-[8px] bg-transparent p-1 text-[11px] hover:bg-[var(--surface)]"
                   style={{ color: 'var(--ink-muted)' }}
                 >
-                  <RefreshCw size={12} />
+                  <RefreshCw size={12} className={refreshingDevices ? 'animate-spin' : ''} />
                 </button>
               </div>
 
@@ -342,7 +420,7 @@ export const TopBar: React.FC = () => {
                 {(['dual', 'system', 'mic'] as AudioMode[]).map((m) => (
                   <button
                     key={m}
-                    disabled={isRecording}
+                    disabled={audioLocked}
                     onClick={() => setAudioMode(m)}
                     className={`tactile rounded-[9px] py-1.5 text-[12.5px] font-medium ${
                       audioMode === m ? 'shadow-nav-pill' : ''
@@ -363,7 +441,7 @@ export const TopBar: React.FC = () => {
                     麦克风
                   </label>
                   <SelectPicker
-                    disabled={isRecording}
+                    disabled={audioLocked}
                     value={micIdx ?? ''}
                     onChange={(v) => setMicIdx(v === '' ? null : Number(v))}
                     options={(audioDevices?.microphones || []).map((d) => ({
@@ -383,7 +461,7 @@ export const TopBar: React.FC = () => {
                     系统声音
                   </label>
                   <SelectPicker
-                    disabled={isRecording}
+                    disabled={audioLocked}
                     value={sysIdx ?? ''}
                     onChange={(v) => setSysIdx(v === '' ? null : Number(v))}
                     options={(audioDevices?.loopbacks || []).map((d) => ({
@@ -415,17 +493,12 @@ export const TopBar: React.FC = () => {
           )}
         </div>
 
-        {/* Minimal Audio Meter */}
+        {/* Minimal Audio Meter (isolated 15fps subscription) */}
         <div
           className="hidden h-9 shrink-0 items-center gap-2.5 rounded-[12px] px-2.5 lg:flex"
           style={{ background: 'var(--surface)' }}
         >
-          {(audioMode === 'mic' || audioMode === 'dual') && (
-            <LevelPill level={micLevel} active={isRecording} label="麦" />
-          )}
-          {(audioMode === 'system' || audioMode === 'dual') && (
-            <LevelPill level={systemLevel} active={isRecording} label="系统" />
-          )}
+          <LiveAudioMeters audioMode={audioMode} isRecording={isRecording} />
           <span
             className="h-2 w-2 shrink-0 rounded-full"
             style={{ background: dotColor }}

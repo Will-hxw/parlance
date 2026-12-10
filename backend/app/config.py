@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Literal
 
@@ -228,7 +229,8 @@ class PipelineConfig(BaseModel):
     coalesce_max_words: int = 160
     coalesce_max_chars: int = 300
     coalesce_max_duration_sec: float = 24.0
-    refine_concurrency: int = 3
+    refine_concurrency: int = 6
+    refine_thinking: bool = False
     advisor_auto_push: bool = True
     advisor_min_words: int = 100
     advisor_cooldown_sec: int = 60
@@ -317,6 +319,7 @@ def is_masked_placeholder(value: str) -> bool:
 class SettingsManager:
     def __init__(self, path: Path = SETTINGS_PATH) -> None:
         self.path = path
+        self._lock = threading.Lock()
         self._settings = self._load()
 
     def _load(self) -> AppSettings:
@@ -327,29 +330,41 @@ class SettingsManager:
                 return AppSettings.model_validate(raw)
             except Exception:
                 pass
-        settings = AppSettings()
-        # Optional proxy fallback from environment
-        env_proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or ""
-        if env_proxy:
-            settings.proxy_url = env_proxy
-        return settings
+        return AppSettings()
 
     @property
     def current(self) -> AppSettings:
         return self._settings
 
     def save(self, incoming: dict[str, Any]) -> AppSettings:
-        """Merge incoming settings while preserving masked secrets."""
-        current_dict = self._settings.model_dump()
-        merged = self._deep_merge_preserve_secrets(current_dict, incoming)
-        validated = AppSettings.model_validate(merged)
-        ensure_data_dirs()
-        self.path.write_text(
-            json.dumps(validated.model_dump(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        self._settings = validated
-        return validated
+        """Atomically merge and persist incoming settings while preserving masked secrets."""
+        with self._lock:
+            current_dict = self._settings.model_dump()
+            merged = self._deep_merge_preserve_secrets(current_dict, incoming)
+            # Support cloning real secret between LLM slots when UI only holds masked placeholders
+            for slot_name in ("llm_refine", "llm_advisor", "llm_vision", "llm_audio"):
+                slot_in = incoming.get(slot_name)
+                if not isinstance(slot_in, dict):
+                    continue
+                src_slot = slot_in.get("clone_key_from")
+                if src_slot in ("llm_refine", "llm_advisor", "llm_vision", "llm_audio"):
+                    src_key = (merged.get(src_slot) or {}).get("api_key", "")
+                    if src_key and isinstance(merged.get(slot_name), dict):
+                        merged[slot_name]["api_key"] = src_key
+                if isinstance(merged.get(slot_name), dict):
+                    merged[slot_name].pop("clone_key_from", None)
+
+            validated = AppSettings.model_validate(merged)
+            ensure_data_dirs()
+            payload = json.dumps(validated.model_dump(), ensure_ascii=False, indent=2)
+            tmp_path = self.path.with_suffix(self.path.suffix + ".tmp")
+            with open(tmp_path, "w", encoding="utf-8") as fp:
+                fp.write(payload)
+                fp.flush()
+                os.fsync(fp.fileno())
+            os.replace(tmp_path, self.path)
+            self._settings = validated
+            return validated
 
     def to_masked_dict(self) -> dict[str, Any]:
         data = self._settings.model_dump()
@@ -369,7 +384,7 @@ class SettingsManager:
     ) -> dict[str, Any]:
         result = dict(base)
         for k, v in patch.items():
-            if k == "has_api_key":
+            if k in ("has_api_key", "clone_key_from"):
                 continue
             if isinstance(v, dict) and isinstance(result.get(k), dict):
                 result[k] = self._deep_merge_preserve_secrets(result[k], v)

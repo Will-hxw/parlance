@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { ChevronDown, ChevronUp, Power, RefreshCw, Trash2 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { api } from '../api/client';
 import { useMeetingStore } from '../stores/meetingStore';
 import type { DebugLogEntry } from '../types/meeting';
@@ -11,36 +12,87 @@ function formatTimer(sec: number): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
+function formatLocalTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(11, 19);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+}
+
+const RecordingTimer: React.FC = React.memo(() => {
+  const recordingSec = useMeetingStore((s) => s.recordingSec);
+  return <span>{formatTimer(recordingSec)}</span>;
+});
+RecordingTimer.displayName = 'RecordingTimer';
+
 export const DebugDrawer: React.FC = () => {
-  const { recordingSec, showDebugDrawer, toggleDebugDrawer, pushToast } = useMeetingStore();
+  const { showDebugDrawer, toggleDebugDrawer, pushToast } = useMeetingStore(
+    useShallow((s) => ({
+      showDebugDrawer: s.showDebugDrawer,
+      toggleDebugDrawer: s.toggleDebugDrawer,
+      pushToast: s.pushToast,
+    }))
+  );
   const [logs, setLogs] = useState<DebugLogEntry[]>([]);
+  const [shuttingDown, setShuttingDown] = useState(false);
 
   const handleShutdown = async () => {
+    if (shuttingDown) return;
     if (!window.confirm('确认彻底退出 Parlance 后台服务？')) return;
+    setShuttingDown(true);
     try {
-      await fetch('/api/system/shutdown', { method: 'POST' });
+      const res = await fetch('/api/system/shutdown', { method: 'POST' });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
       pushToast('info', '服务已停止，可以关闭窗口');
       window.setTimeout(() => window.close(), 350);
-    } catch {
-      pushToast('error', '退出请求失败');
+    } catch (err) {
+      setShuttingDown(false);
+      pushToast('error', `退出请求失败：${(err as Error).message}`);
     }
   };
 
-  const fetchLogs = async () => {
+  const fetchLogs = useCallback(async () => {
     try {
       const res = await api.getDebugLogs(150);
       setLogs(res.logs);
     } catch {
-      // ignore
+      // ignore transient errors
     }
-  };
+  }, []);
 
   useEffect(() => {
     if (!showDebugDrawer) return;
-    fetchLogs();
-    const timer = window.setInterval(fetchLogs, 2500);
-    return () => clearInterval(timer);
+    let cancelled = false;
+    let timer: number | null = null;
+
+    const loop = async () => {
+      try {
+        const res = await api.getDebugLogs(150);
+        if (!cancelled) setLogs(res.logs);
+      } catch {
+        // ignore
+      }
+      if (!cancelled) {
+        timer = window.setTimeout(loop, 2500);
+      }
+    };
+    loop();
+
+    return () => {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
+    };
   }, [showDebugDrawer]);
+
+  const handleClearLogs = async () => {
+    try {
+      await api.clearDebugLogs();
+      setLogs([]);
+    } catch (err) {
+      pushToast('error', `清空日志失败：${(err as Error).message}`);
+    }
+  };
 
   return (
     <footer
@@ -63,10 +115,7 @@ export const DebugDrawer: React.FC = () => {
                 <RefreshCw size={11} /> 刷新
               </button>
               <button
-                onClick={async () => {
-                  await api.clearDebugLogs();
-                  setLogs([]);
-                }}
+                onClick={handleClearLogs}
                 className="tactile flex items-center gap-1 bg-transparent"
                 style={{ color: 'var(--ink-muted)' }}
               >
@@ -79,7 +128,7 @@ export const DebugDrawer: React.FC = () => {
           ) : (
             logs.map((l) => (
               <div key={l.seq} className="leading-relaxed">
-                <span style={{ color: 'var(--ink-muted)' }}>{l.ts.slice(11, 19)}</span>{' '}
+                <span style={{ color: 'var(--ink-muted)' }}>{formatLocalTime(l.ts)}</span>{' '}
                 <span
                   style={{
                     color:
@@ -103,7 +152,7 @@ export const DebugDrawer: React.FC = () => {
         className="font-mono-meta flex h-7 items-center justify-between px-4 text-[11px]"
         style={{ color: 'var(--ink-muted)' }}
       >
-        <span>{formatTimer(recordingSec)}</span>
+        <RecordingTimer />
         <div className="flex items-center gap-3">
           <button
             onClick={() => toggleDebugDrawer()}
@@ -114,6 +163,7 @@ export const DebugDrawer: React.FC = () => {
             {showDebugDrawer ? <ChevronDown size={11} /> : <ChevronUp size={11} />}
           </button>
           <button
+            disabled={shuttingDown}
             onClick={handleShutdown}
             title="彻底退出后台服务"
             className="tactile flex items-center gap-1 bg-transparent hover:text-[var(--wrong-ink)]"

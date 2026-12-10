@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
+import { useShallow } from 'zustand/react/shallow';
 import {
   ArrowDown,
   Check,
@@ -60,7 +61,22 @@ export const TimelinePanel: React.FC = () => {
     setQuotedUtteranceId,
     setAdvisorTab,
     pushToast,
-  } = useMeetingStore();
+  } = useMeetingStore(
+    useShallow((s) => ({
+      meeting: s.meeting,
+      speakers: s.speakers,
+      utterances: s.utterances,
+      drafts: s.drafts,
+      settings: s.settings,
+      highlightedUtteranceId: s.highlightedUtteranceId,
+      upsertSpeaker: s.upsertSpeaker,
+      upsertUtterance: s.upsertUtterance,
+      applySnapshot: s.applySnapshot,
+      setQuotedUtteranceId: s.setQuotedUtteranceId,
+      setAdvisorTab: s.setAdvisorTab,
+      pushToast: s.pushToast,
+    }))
+  );
 
   const [searchText, setSearchText] = useState('');
   const [filterSpeakerId, setFilterSpeakerId] = useState('');
@@ -83,6 +99,8 @@ export const TimelinePanel: React.FC = () => {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [playingAudioId, setPlayingAudioId] = useState<string | null>(null);
   const [importBusy, setImportBusy] = useState(false);
+  const [pendingOps, setPendingOps] = useState<Record<string, boolean>>({});
+  const [justRefinedIds, setJustRefinedIds] = useState<Record<string, boolean>>({});
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const audioElRef = useRef<HTMLAudioElement | null>(null);
@@ -90,6 +108,68 @@ export const TimelinePanel: React.FC = () => {
   const [autoFollow, setAutoFollow] = useState(true);
   const [unreadCount, setUnreadCount] = useState(0);
   const prevCountRef = useRef(0);
+  const prevStatusMapRef = useRef<Record<string, string>>({});
+  const programmaticScrollUntilRef = useRef(0);
+  const lastHighlightedRef = useRef<string | null>(null);
+
+  const stopAudio = useCallback(() => {
+    const cur = audioElRef.current;
+    audioElRef.current = null;
+    if (cur) {
+      cur.onended = null;
+      cur.onerror = null;
+      try {
+        cur.pause();
+        cur.src = '';
+      } catch {
+        // ignore
+      }
+    }
+    setPlayingAudioId(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      stopAudio();
+    };
+  }, [stopAudio]);
+
+  useEffect(() => {
+    if (!editingSpeaker) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setEditingSpeaker(null);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [editingSpeaker]);
+
+  // Animate only utterances that JUST transitioned into 'refined' (avoid re-animating on virtual scroll)
+  useEffect(() => {
+    const newlyRefined: string[] = [];
+    const nextMap: Record<string, string> = {};
+    for (const u of utterances) {
+      nextMap[u.id] = u.status;
+      const prevSt = prevStatusMapRef.current[u.id];
+      if (prevSt && prevSt !== 'refined' && u.status === 'refined') {
+        newlyRefined.push(u.id);
+      }
+    }
+    prevStatusMapRef.current = nextMap;
+    if (newlyRefined.length > 0) {
+      setJustRefinedIds((prev) => {
+        const next = { ...prev };
+        for (const id of newlyRefined) next[id] = true;
+        return next;
+      });
+      window.setTimeout(() => {
+        setJustRefinedIds((prev) => {
+          const next = { ...prev };
+          for (const id of newlyRefined) delete next[id];
+          return next;
+        });
+      }, 360);
+    }
+  }, [utterances]);
 
   const speakerMap = useMemo(() => {
     const map: Record<string, Speaker> = {};
@@ -110,54 +190,67 @@ export const TimelinePanel: React.FC = () => {
     });
   }, [utterances, filterSpeakerId, starredOnly, searchText]);
 
-  const draftList = Object.values(drafts).filter((d) => d.raw_text.trim().length > 0);
+  const draftList = useMemo(
+    () => Object.values(drafts).filter((d) => d.raw_text.trim().length > 0),
+    [drafts]
+  );
   const timelineOrder = settings?.pipeline.timeline_order || 'original_first';
 
   const virtualizer = useVirtualizer({
     count: filteredUtterances.length,
     getScrollElement: () => scrollRef.current,
+    getItemKey: (index) => filteredUtterances[index]?.id ?? index,
     estimateSize: () => 122,
     overscan: 8,
   });
 
   useEffect(() => {
-    if (!highlightedUtteranceId) return;
-    let idx = filteredUtterances.findIndex((u) => u.id === highlightedUtteranceId);
+    if (!highlightedUtteranceId) {
+      lastHighlightedRef.current = null;
+      return;
+    }
+    if (lastHighlightedRef.current === highlightedUtteranceId) return;
+    const idx = filteredUtterances.findIndex((u) => u.id === highlightedUtteranceId);
     if (idx < 0 && (searchText || filterSpeakerId || starredOnly)) {
+      // Clear filters first; next render will have the full list and scroll cleanly
       setSearchText('');
       setFilterSpeakerId('');
       setStarredOnly(false);
-      idx = utterances.findIndex((u) => u.id === highlightedUtteranceId);
+      return;
     }
     if (idx >= 0) {
+      lastHighlightedRef.current = highlightedUtteranceId;
       setAutoFollow(false);
-      virtualizer.scrollToIndex(idx, { align: 'center', behavior: 'smooth' });
+      programmaticScrollUntilRef.current = Date.now() + 600;
+      virtualizer.scrollToIndex(idx, { align: 'center', behavior: 'auto' });
     }
-  }, [highlightedUtteranceId, filteredUtterances, utterances, searchText, filterSpeakerId, starredOnly, virtualizer]);
+  }, [highlightedUtteranceId, filteredUtterances, searchText, filterSpeakerId, starredOnly, virtualizer]);
 
   useEffect(() => {
-    if (utterances.length > prevCountRef.current) {
-      const added = utterances.length - prevCountRef.current;
-      if (autoFollow) {
-        requestAnimationFrame(() => {
-          if (scrollRef.current) {
-            scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-          }
-        });
-      } else {
-        setUnreadCount((c) => c + added);
-      }
+    const curCount = filteredUtterances.length;
+    const added = Math.max(0, curCount - prevCountRef.current);
+    prevCountRef.current = curCount;
+
+    if (autoFollow && (added > 0 || draftList.length > 0)) {
+      programmaticScrollUntilRef.current = Date.now() + 250;
+      requestAnimationFrame(() => {
+        if (scrollRef.current) {
+          scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+        }
+      });
+    } else if (!autoFollow && added > 0) {
+      setUnreadCount((c) => c + added);
     }
-    prevCountRef.current = utterances.length;
-  }, [utterances.length, draftList.length, autoFollow]);
+  }, [filteredUtterances.length, draftList.length, autoFollow]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
+    if (Date.now() < programmaticScrollUntilRef.current) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     if (distanceFromBottom < 80) {
-      setAutoFollow(true);
-      setUnreadCount(0);
+      if (!autoFollow) setAutoFollow(true);
+      if (unreadCount > 0) setUnreadCount(0);
     } else if (autoFollow) {
       setAutoFollow(false);
     }
@@ -166,135 +259,177 @@ export const TimelinePanel: React.FC = () => {
   const scrollToBottom = () => {
     setAutoFollow(true);
     setUnreadCount(0);
+    programmaticScrollUntilRef.current = Date.now() + 650;
     if (scrollRef.current) {
       scrollRef.current.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' });
     }
   };
 
-  const handleCopy = (u: Utterance) => {
+  const runGuarded = async (opKey: string, fn: () => Promise<void>) => {
+    if (pendingOps[opKey]) return;
+    setPendingOps((p) => ({ ...p, [opKey]: true }));
+    try {
+      await fn();
+    } finally {
+      setPendingOps((p) => {
+        const next = { ...p };
+        delete next[opKey];
+        return next;
+      });
+    }
+  };
+
+  const handleCopy = async (u: Utterance) => {
     const sp = speakerMap[u.speaker_id]?.display_name || 'Speaker';
     const text = `[${formatTimeMs(u.start_ms)}] ${sp}\n${u.corrected_text}\n${u.semantic_translation}`;
-    navigator.clipboard.writeText(text);
-    setCopiedId(u.id);
-    window.setTimeout(() => setCopiedId((prev) => (prev === u.id ? null : prev)), 1400);
-  };
-
-  const handleStar = async (u: Utterance) => {
     try {
-      const res = await api.updateUtterance(u.id, { is_starred: !u.is_starred });
-      upsertUtterance(res.utterance);
-    } catch (err) {
-      pushToast('error', (err as Error).message);
+      await navigator.clipboard.writeText(text);
+      setCopiedId(u.id);
+      window.setTimeout(() => setCopiedId((prev) => (prev === u.id ? null : prev)), 1400);
+    } catch {
+      pushToast('error', '复制失败');
     }
   };
 
-  const handleRetryRefine = async (u: Utterance) => {
-    try {
-      await api.retryRefine(u.id);
-    } catch (err) {
-      pushToast('error', (err as Error).message);
-    }
-  };
+  const handleStar = (u: Utterance) =>
+    runGuarded(`star:${u.id}`, async () => {
+      try {
+        const res = await api.updateUtterance(u.id, { is_starred: !u.is_starred });
+        upsertUtterance(res.utterance);
+      } catch (err) {
+        pushToast('error', (err as Error).message);
+      }
+    });
 
-  const handleRelisten = async (u: Utterance) => {
-    try {
-      pushToast('info', '重听原声中...');
-      const res = await api.relistenUtterance(u.id);
-      upsertUtterance(res.utterance);
-      pushToast('info', '原声复核完成');
-    } catch (err) {
-      pushToast('error', (err as Error).message);
-    }
-  };
+  const handleRetryRefine = (u: Utterance) =>
+    runGuarded(`retry:${u.id}`, async () => {
+      try {
+        await api.retryRefine(u.id);
+      } catch (err) {
+        pushToast('error', (err as Error).message);
+      }
+    });
+
+  const handleRelisten = (u: Utterance) =>
+    runGuarded(`relisten:${u.id}`, async () => {
+      try {
+        pushToast('info', '重听原声中...');
+        const res = await api.relistenUtterance(u.id);
+        upsertUtterance(res.utterance);
+        pushToast('info', '原声复核完成');
+      } catch (err) {
+        pushToast('error', (err as Error).message);
+      }
+    });
 
   const handlePlayAudio = (u: Utterance) => {
-    if (audioElRef.current) {
-      audioElRef.current.pause();
-      audioElRef.current = null;
-    }
-    if (playingAudioId === u.id) {
-      setPlayingAudioId(null);
-      return;
-    }
+    const wasSame = playingAudioId === u.id;
+    stopAudio();
+    if (wasSame) return;
+
     const audio = new Audio(`/api/utterances/${u.id}/audio?t=${Date.now()}`);
     audioElRef.current = audio;
     setPlayingAudioId(u.id);
-    audio.onended = () => setPlayingAudioId(null);
+    audio.onended = () => {
+      if (audioElRef.current !== audio) return;
+      stopAudio();
+    };
     audio.onerror = () => {
-      setPlayingAudioId(null);
+      if (audioElRef.current !== audio) return;
+      stopAudio();
       pushToast('warning', '无本地录音片段');
     };
-    audio.play().catch(() => setPlayingAudioId(null));
+    audio.play().catch(() => {
+      if (audioElRef.current === audio) stopAudio();
+    });
   };
 
-  const handleAskAdvisor = async (u: Utterance, mode: 'analyze' | 'question') => {
-    if (!meeting) return;
-    setAdvisorTab('advisor');
-    const hint =
-      mode === 'question'
-        ? '请重点针对这条发言，拟 2~3 个礼貌、自然、可直接照念的地道英文追问。'
-        : '请拆解这条发言背后的深层意图、隐含前提与我方背景资料的关联或矛盾点。';
-    try {
-      await api.triggerAdvisor(meeting.id, {
-        trigger_type: 'utterance_action',
-        utterance_ids: [u.id],
-        action_hint: hint,
-      });
-    } catch (err) {
-      pushToast('error', (err as Error).message);
-    }
-  };
-
-  const handleSaveSpeaker = async () => {
-    if (!editingSpeaker) return;
-    try {
-      const res = await api.updateSpeaker(editingSpeaker.speaker.id, {
-        display_name: editingSpeaker.name,
-        role: editingSpeaker.role,
-      });
-      upsertSpeaker(res.speaker);
-      setEditingSpeaker(null);
-    } catch (err) {
-      pushToast('error', (err as Error).message);
-    }
-  };
-
-  const handleReassignSpeaker = async (utteranceId: string, newSpeakerId: string) => {
-    try {
-      const res = await api.updateUtterance(utteranceId, { speaker_id: newSpeakerId });
-      upsertUtterance(res.utterance);
-      setEditingSpeaker(null);
-    } catch (err) {
-      pushToast('error', (err as Error).message);
-    }
-  };
-
-  const handleMergeSpeaker = async (sourceSpeakerId: string, targetSpeakerId: string) => {
-    try {
-      const res = await api.mergeSpeaker(sourceSpeakerId, targetSpeakerId);
-      if (res.snapshot) {
-        applySnapshot(res.snapshot);
+  const handleAskAdvisor = (u: Utterance, mode: 'analyze' | 'question') =>
+    runGuarded(`adv:${u.id}:${mode}`, async () => {
+      if (!meeting) return;
+      setAdvisorTab('advisor');
+      const hint =
+        mode === 'question'
+          ? '请重点针对这条发言，拟 2~3 个礼貌、自然、可直接照念的地道英文追问。'
+          : '请拆解这条发言背后的深层意图、隐含前提与我方背景资料的关联或矛盾点。';
+      try {
+        await api.triggerAdvisor(meeting.id, {
+          trigger_type: 'utterance_action',
+          utterance_ids: [u.id],
+          action_hint: hint,
+        });
+      } catch (err) {
+        pushToast('error', (err as Error).message);
       }
-      setEditingSpeaker(null);
-      pushToast('info', '已合并整场说话人');
-    } catch (err) {
-      pushToast('error', (err as Error).message);
-    }
-  };
+    });
 
-  const handleSaveInlineEdit = async () => {
-    if (!editingUtt) return;
-    try {
-      const res = await api.updateUtterance(editingUtt.id, {
-        corrected_text: editingUtt.corrected_text,
-        semantic_translation: editingUtt.semantic_translation,
-      });
-      upsertUtterance(res.utterance);
-      setEditingUtt(null);
-    } catch (err) {
-      pushToast('error', (err as Error).message);
-    }
-  };
+  const handleSaveSpeaker = () =>
+    runGuarded('saveSpeaker', async () => {
+      if (!editingSpeaker) return;
+      const trimmed = editingSpeaker.name.trim();
+      if (!trimmed) {
+        pushToast('warning', '说话人名称不能为空');
+        return;
+      }
+      try {
+        const res = await api.updateSpeaker(editingSpeaker.speaker.id, {
+          display_name: trimmed,
+          role: editingSpeaker.role,
+        });
+        upsertSpeaker(res.speaker);
+        setEditingSpeaker(null);
+      } catch (err) {
+        pushToast('error', (err as Error).message);
+      }
+    });
+
+  const handleReassignSpeaker = (utteranceId: string, newSpeakerId: string) =>
+    runGuarded(`reassign:${utteranceId}`, async () => {
+      try {
+        const res = await api.updateUtterance(utteranceId, { speaker_id: newSpeakerId });
+        upsertUtterance(res.utterance);
+        setEditingSpeaker(null);
+      } catch (err) {
+        pushToast('error', (err as Error).message);
+      }
+    });
+
+  const handleMergeSpeaker = (sourceSpeakerId: string, targetSpeakerId: string) =>
+    runGuarded(`merge:${sourceSpeakerId}`, async () => {
+      const srcName = speakerMap[sourceSpeakerId]?.display_name || '该说话人';
+      const tgtName = speakerMap[targetSpeakerId]?.display_name || '目标说话人';
+      if (!window.confirm(`确认将本场所有「${srcName}」的发言合并到「${tgtName}」？（合并后不可撤销）`)) {
+        return;
+      }
+      try {
+        const res = await api.mergeSpeaker(sourceSpeakerId, targetSpeakerId);
+        if (filterSpeakerId === sourceSpeakerId) {
+          setFilterSpeakerId(targetSpeakerId);
+        }
+        if (res.snapshot) {
+          applySnapshot(res.snapshot);
+        }
+        setEditingSpeaker(null);
+        pushToast('info', '已合并整场说话人');
+      } catch (err) {
+        pushToast('error', (err as Error).message);
+      }
+    });
+
+  const handleSaveInlineEdit = () =>
+    runGuarded('saveEdit', async () => {
+      if (!editingUtt) return;
+      try {
+        const res = await api.updateUtterance(editingUtt.id, {
+          corrected_text: editingUtt.corrected_text,
+          semantic_translation: editingUtt.semantic_translation,
+        });
+        upsertUtterance(res.utterance);
+        setEditingUtt(null);
+      } catch (err) {
+        pushToast('error', (err as Error).message);
+      }
+    });
 
   const handleImportAudio = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -451,7 +586,7 @@ export const TimelinePanel: React.FC = () => {
                         semantic_translation: u.semantic_translation,
                       })
                     }
-                    className={`mt-1.5 ${u.status === 'refined' ? 'refine-upgrade' : ''}`}
+                    className={`mt-1.5 ${justRefinedIds[u.id] ? 'refine-upgrade' : ''}`}
                   >
                     {u.status === 'refining' || u.status === 'queued' ? (
                       <div className="flex items-center gap-1.5 text-[12.5px]" style={{ color: 'var(--ink-muted)' }}>
@@ -770,7 +905,10 @@ export const TimelinePanel: React.FC = () => {
                 onChange={(e) =>
                   setEditingSpeaker({ ...editingSpeaker, name: e.target.value })
                 }
-                onKeyDown={(e) => e.key === 'Enter' && handleSaveSpeaker()}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === 'Enter') handleSaveSpeaker();
+                }}
                 placeholder="输入名称"
                 className="input-flat h-10 px-3.5 text-[14px]"
               />

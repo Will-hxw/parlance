@@ -111,9 +111,16 @@ async def api_update_meeting(meeting_id: str, req: UpdateMeetingReq):
 
 @router.delete("/meetings/{meeting_id}")
 async def api_delete_meeting(meeting_id: str):
+    import shutil
+    from app.config import RECORDINGS_DIR, UPLOADS_DIR
+
     c = get_container()
-    await c.session_mgr.stop_recording(meeting_id)
+    await c.session_mgr.cancel_meeting_tasks(meeting_id)
     c.repo.delete_meeting(meeting_id)
+    for base in (RECORDINGS_DIR, UPLOADS_DIR):
+        target = (base / meeting_id).resolve()
+        if target.is_relative_to(base.resolve()) and target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
     return {"ok": True}
 
 
@@ -140,6 +147,8 @@ async def api_start_recording(meeting_id: str, req: StartRecordingReq):
 @router.post("/meetings/{meeting_id}/recording/pause")
 async def api_pause_recording(meeting_id: str):
     c = get_container()
+    if not c.repo.get_meeting(meeting_id):
+        raise HTTPException(status_code=404, detail="会议不存在")
     await c.session_mgr.pause_recording(meeting_id)
     m = c.repo.get_meeting(meeting_id)
     await c.session_mgr.broadcast(meeting_id, {"type": "meeting_updated", "meeting": m})
@@ -149,7 +158,12 @@ async def api_pause_recording(meeting_id: str):
 @router.post("/meetings/{meeting_id}/recording/resume")
 async def api_resume_recording(meeting_id: str):
     c = get_container()
-    await c.session_mgr.resume_recording(meeting_id)
+    if not c.repo.get_meeting(meeting_id):
+        raise HTTPException(status_code=404, detail="会议不存在")
+    try:
+        await c.session_mgr.resume_recording(meeting_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     m = c.repo.get_meeting(meeting_id)
     await c.session_mgr.broadcast(meeting_id, {"type": "meeting_updated", "meeting": m})
     return {"ok": True, "meeting": m}
@@ -158,6 +172,8 @@ async def api_resume_recording(meeting_id: str):
 @router.post("/meetings/{meeting_id}/recording/stop")
 async def api_stop_recording(meeting_id: str):
     c = get_container()
+    if not c.repo.get_meeting(meeting_id):
+        raise HTTPException(status_code=404, detail="会议不存在")
     await c.session_mgr.stop_recording(meeting_id)
     m = c.repo.get_meeting(meeting_id)
     await c.session_mgr.broadcast(meeting_id, {"type": "meeting_updated", "meeting": m})
@@ -167,6 +183,8 @@ async def api_stop_recording(meeting_id: str):
 @router.post("/meetings/{meeting_id}/recording/echo-guard")
 async def api_toggle_echo_guard(meeting_id: str, req: EchoGuardReq):
     c = get_container()
+    if not c.repo.get_meeting(meeting_id):
+        raise HTTPException(status_code=404, detail="会议不存在")
     c.session_mgr.set_echo_guard(meeting_id, req.enabled)
     m = c.repo.get_meeting(meeting_id)
     await c.session_mgr.broadcast(meeting_id, {"type": "meeting_updated", "meeting": m})
@@ -278,10 +296,20 @@ async def api_import_audio(meeting_id: str, file: UploadFile = File(...)):
     if not c.repo.get_meeting(meeting_id):
         raise HTTPException(status_code=404, detail="会议不存在")
     suffix = Path(file.filename or "audio.wav").suffix or ".wav"
-    raw = await file.read()
+    max_audio_bytes = 300 * 1024 * 1024
+    total_written = 0
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tf:
-        tf.write(raw)
         tmp_path = Path(tf.name)
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            total_written += len(chunk)
+            if total_written > max_audio_bytes:
+                tf.close()
+                tmp_path.unlink(missing_ok=True)
+                raise HTTPException(status_code=400, detail="导入音频文件超过 300MB 限制")
+            tf.write(chunk)
     try:
         res = await c.session_mgr.import_audio_file(meeting_id, tmp_path)
         return {"ok": True, **res}

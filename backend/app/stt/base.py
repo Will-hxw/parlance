@@ -35,6 +35,7 @@ class STTToken:
     start_ms: int = 0
     end_ms: int = 0
     confidence: float = 1.0
+    is_subword: bool = False
 
 
 @dataclass
@@ -56,11 +57,19 @@ class BatchUtteranceResult:
     end_ms: int
 
 
+class FatalSTTError(RuntimeError):
+    """Non-retryable STT error (e.g. invalid API key, insufficient balance, invalid model)."""
+
+
 class STTProvider(ABC):
     """Unified real-time streaming STT interface."""
 
     @abstractmethod
     async def connect(self, config: STTSessionConfig) -> None: ...
+
+    def enqueue_audio(self, pcm16_bytes: bytes, timeline_ms: int = 0) -> None:
+        """Non-blocking synchronous audio enqueue to preserve strict frame order."""
+        raise NotImplementedError
 
     @abstractmethod
     async def send_audio(self, pcm16_bytes: bytes, timeline_ms: int = 0) -> None: ...

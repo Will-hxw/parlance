@@ -1,8 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { marked } from 'marked';
 import { ImagePlus, Loader2, PanelRightClose, X } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { api } from '../api/client';
 import { useMeetingStore } from '../stores/meetingStore';
+import { MarkdownBlock } from './MarkdownBlock';
+
+const MAX_PASTE_IMAGE_BYTES = 10 * 1024 * 1024;
 
 const QUICK_CAPSULES = [
   { label: '拟英文', prompt: '帮我把这段意思翻成自然口语的会议英文：' },
@@ -10,10 +13,6 @@ const QUICK_CAPSULES = [
   { label: '找漏洞', prompt: '平实指出刚才这段话有哪些隐含前提、没说清的边界条件，或和背景资料不一致的地方。' },
   { label: '核资料', prompt: '对照我们上传的资料，核一下刚才提到的数据和结论是否一致，有出入标出页码。' },
 ];
-
-function renderMarkdownHtml(md: string): string {
-  return marked.parse(md || '', { async: false, breaks: true }) as string;
-}
 
 function uploadPathToUrl(filePath?: string): string {
   if (!filePath) return '';
@@ -38,7 +37,20 @@ export const ChatColumn: React.FC = () => {
     appendChatMessage,
     toggleChatColumn,
     pushToast,
-  } = useMeetingStore();
+  } = useMeetingStore(
+    useShallow((s) => ({
+      meeting: s.meeting,
+      settings: s.settings,
+      utterances: s.utterances,
+      speakers: s.speakers,
+      chatMessages: s.chatMessages,
+      quotedUtteranceId: s.quotedUtteranceId,
+      setQuotedUtteranceId: s.setQuotedUtteranceId,
+      appendChatMessage: s.appendChatMessage,
+      toggleChatColumn: s.toggleChatColumn,
+      pushToast: s.pushToast,
+    }))
+  );
 
   const [chatInput, setChatInput] = useState('');
   const [chatSending, setChatSending] = useState(false);
@@ -50,9 +62,18 @@ export const ChatColumn: React.FC = () => {
   } | null>(null);
   const [uploadingImage, setUploadingImage] = useState(false);
 
-  const chatEndRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const isAtBottomRef = useRef(true);
+  const chatAbortRef = useRef<AbortController | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const imgFileRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    return () => {
+      chatAbortRef.current?.abort();
+      chatAbortRef.current = null;
+    };
+  }, []);
 
   const speakerMap = useMemo(() => {
     const m: Record<string, string> = {};
@@ -72,7 +93,9 @@ export const ChatColumn: React.FC = () => {
   );
 
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const el = listRef.current;
+    if (!el || !isAtBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
   }, [chatMessages.length, streamingReply, streamingThinking, chatSending]);
 
   useEffect(() => {
@@ -89,6 +112,11 @@ export const ChatColumn: React.FC = () => {
       : settings?.llm_advisor?.model) || 'MiniMax-M4';
 
   const uploadImageFile = async (file: File) => {
+    if (file.size > MAX_PASTE_IMAGE_BYTES) {
+      pushToast('warning', '单张截图不能超过 10MB');
+      return;
+    }
+    const targetMeetingId = meeting.id;
     setUploadingImage(true);
     try {
       const dataUri = await new Promise<string>((resolve, reject) => {
@@ -97,15 +125,17 @@ export const ChatColumn: React.FC = () => {
         reader.onerror = () => reject(new Error('读取图片失败'));
         reader.readAsDataURL(file);
       });
-      const res = await api.pasteImage(meeting.id, {
+      const res = await api.pasteImage(targetMeetingId, {
         data_uri: dataUri,
         filename: file.name || `ppt_${Date.now()}.png`,
         add_to_context: false,
       });
-      setPastedImage({
-        image_path: res.image_path,
-        thumb_url: res.thumb_url,
-      });
+      if (useMeetingStore.getState().activeMeetingId === targetMeetingId) {
+        setPastedImage({
+          image_path: res.image_path,
+          thumb_url: res.thumb_url,
+        });
+      }
     } catch (err) {
       pushToast('error', (err as Error).message);
     } finally {
@@ -132,12 +162,22 @@ export const ChatColumn: React.FC = () => {
     const text = (overrideText ?? chatInput).trim();
     if ((!text && !pastedImage) || chatSending) return;
 
+    const targetMeetingId = meeting.id;
+    chatAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    chatAbortRef.current = ctrl;
+
     setChatSending(true);
     setStreamingReply('');
     setStreamingThinking('');
+    isAtBottomRef.current = true;
 
+    const prevInput = chatInput;
+    const prevImg = pastedImage;
+    const prevQuoted = quotedUtteranceId;
     const imgPath = pastedImage?.image_path || '';
     const qId = quotedUtteranceId || '';
+    let userMsgAccepted = false;
 
     setChatInput('');
     setPastedImage(null);
@@ -147,10 +187,13 @@ export const ChatColumn: React.FC = () => {
       let acc = '';
       let thinkAcc = '';
       await api.streamChat(
-        meeting.id,
+        targetMeetingId,
         { content: text, image_path: imgPath, quoted_utterance_id: qId },
         (evt) => {
+          if (ctrl.signal.aborted) return;
+          if (useMeetingStore.getState().activeMeetingId !== targetMeetingId) return;
           if (evt.type === 'user_message' && evt.message) {
+            userMsgAccepted = true;
             appendChatMessage(evt.message as never);
           } else if (evt.type === 'thinking') {
             thinkAcc += String(evt.text || '');
@@ -165,12 +208,24 @@ export const ChatColumn: React.FC = () => {
           } else if (evt.type === 'error') {
             pushToast('error', String(evt.message || '回复失败'));
           }
-        }
+        },
+        ctrl.signal
       );
     } catch (err) {
-      pushToast('error', (err as Error).message);
+      if ((err as Error).name !== 'AbortError') {
+        if (!userMsgAccepted && !overrideText) {
+          setChatInput(prevInput);
+          setPastedImage(prevImg);
+          setQuotedUtteranceId(prevQuoted);
+        }
+        pushToast('error', (err as Error).message);
+      }
     } finally {
+      if (chatAbortRef.current === ctrl) {
+        chatAbortRef.current = null;
+      }
       setChatSending(false);
+      setStreamingReply('');
       setStreamingThinking('');
     }
   };
@@ -207,7 +262,15 @@ export const ChatColumn: React.FC = () => {
       </div>
 
       {/* Full-height scrollable message list */}
-      <div className="flex-1 space-y-3 overflow-y-auto px-4 pb-3">
+      <div
+        ref={listRef}
+        onScroll={() => {
+          const el = listRef.current;
+          if (!el) return;
+          isAtBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+        }}
+        className="flex-1 space-y-3 overflow-y-auto px-4 pb-3"
+      >
         {chatMessages.length === 0 && !chatSending ? (
           <div
             className="rounded-[16px] p-7 text-center"
@@ -268,10 +331,7 @@ export const ChatColumn: React.FC = () => {
                         {msg.content}
                       </p>
                     ) : (
-                      <div
-                        className="prose-editorial break-words text-[13.5px]"
-                        dangerouslySetInnerHTML={{ __html: renderMarkdownHtml(msg.content) }}
-                      />
+                      <MarkdownBlock content={msg.content} className="break-words text-[13.5px]" />
                     )}
                   </div>
                 </div>
@@ -285,10 +345,7 @@ export const ChatColumn: React.FC = () => {
                   style={{ background: 'var(--selected-fill)' }}
                 >
                   {streamingReply ? (
-                    <div
-                      className="prose-editorial break-words text-[13.5px]"
-                      dangerouslySetInnerHTML={{ __html: renderMarkdownHtml(streamingReply) }}
-                    />
+                    <MarkdownBlock content={streamingReply} className="break-words text-[13.5px]" />
                   ) : (
                     <div className="space-y-1">
                       <div
@@ -315,7 +372,6 @@ export const ChatColumn: React.FC = () => {
             )}
           </>
         )}
-        <div ref={chatEndRef} />
       </div>
 
       {/* Bottom Composer */}
@@ -416,6 +472,7 @@ export const ChatColumn: React.FC = () => {
             value={chatInput}
             onChange={(e) => setChatInput(e.target.value)}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
                 handleSendChat();

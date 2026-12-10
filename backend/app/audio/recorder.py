@@ -112,17 +112,29 @@ class MeetingAudioRecorder:
 
     def start_channel(self, channel: str, timeline_start_ms: int) -> Path:
         with self._lock:
+            old_writer = self._writers.pop(channel, None)
+            old_seg_id = self._segment_ids.pop(channel, None)
+            if old_writer is not None:
+                dur_ms = old_writer.close()
+                if old_seg_id:
+                    self.repo.update_audio_segment_duration(old_seg_id, dur_ms)
+
             existing = self.repo.list_audio_segments(self.meeting_id, channel=channel)
             seg_idx = len(existing)
             wav_path = self.meeting_dir / f"{channel}_seg{seg_idx:03d}.wav"
             writer = CrashSafeWavWriter(wav_path)
-            seg = self.repo.create_audio_segment(
-                meeting_id=self.meeting_id,
-                channel=channel,
-                file_path=str(wav_path),
-                segment_index=seg_idx,
-                timeline_start_ms=timeline_start_ms,
-            )
+            try:
+                seg = self.repo.create_audio_segment(
+                    meeting_id=self.meeting_id,
+                    channel=channel,
+                    file_path=str(wav_path),
+                    segment_index=seg_idx,
+                    timeline_start_ms=timeline_start_ms,
+                )
+            except Exception:
+                writer.close()
+                wav_path.unlink(missing_ok=True)
+                raise
             self._writers[channel] = writer
             self._segment_ids[channel] = seg["id"]
             return wav_path
@@ -168,8 +180,9 @@ def slice_meeting_audio_wav(
     """
     segments = repo.list_audio_segments(meeting_id, channel=channel)
     if not segments:
-        # Try fallback channel if requested channel has no segments
-        segments = repo.list_audio_segments(meeting_id)
+        # Fallback to a single alternate channel (never concatenate two channels end-to-end)
+        alt_channel = "mic" if channel == "system" else "system"
+        segments = repo.list_audio_segments(meeting_id, channel=alt_channel)
     if not segments:
         return None
 
@@ -179,7 +192,8 @@ def slice_meeting_audio_wav(
         win_end = win_start + max_duration_ms
 
     pcm_parts: list[bytes] = []
-    for seg in segments:
+    cursor_ms = win_start
+    for seg in sorted(segments, key=lambda s: (int(s["timeline_start_ms"]), int(s.get("segment_index") or 0))):
         wav_path = Path(seg["file_path"])
         if not wav_path.exists():
             continue
@@ -191,7 +205,7 @@ def slice_meeting_audio_wav(
         actual_dur_ms = actual_data_bytes // BYTES_PER_MS
         seg_end = seg_start + actual_dur_ms
 
-        ov_start = max(win_start, seg_start)
+        ov_start = max(cursor_ms, seg_start)
         ov_end = min(win_end, seg_end)
         if ov_end <= ov_start:
             continue
@@ -209,6 +223,7 @@ def slice_meeting_audio_wav(
             chunk = fp.read(byte_len)
             if chunk:
                 pcm_parts.append(chunk)
+                cursor_ms = ov_end
 
     if not pcm_parts:
         return None

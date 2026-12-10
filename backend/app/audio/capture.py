@@ -173,8 +173,11 @@ class _SingleChannelStream:
             except queue.Full:
                 try:
                     self._queue.get_nowait()
-                    self._queue.put_nowait(resampled)
                 except queue.Empty:
+                    pass
+                try:
+                    self._queue.put_nowait(resampled)
+                except queue.Full:
                     pass
         except Exception:
             self.error_count += 1
@@ -299,7 +302,9 @@ class DualAudioCaptureEngine:
             daemon=True,
         )
         self._thread.start()
-        ready_evt.wait(timeout=8.0)
+        if not ready_evt.wait(timeout=8.0):
+            self.stop()
+            raise RuntimeError("音频设备初始化超时，请检查麦克风/系统声音权限或设备连接")
         if startup_error:
             self.stop()
             raise startup_error[0]
@@ -445,7 +450,11 @@ class DualAudioCaptureEngine:
                             sys_stream.close()
                         try:
                             with PORTAUDIO_LOCK:
-                                pa.terminate()
+                                if pa is not None:
+                                    try:
+                                        pa.terminate()
+                                    finally:
+                                        pa = None
                                 pa = pyaudio.PyAudio()
                             if self.mode in ("system", "dual"):
                                 sys_stream = _SingleChannelStream(pa, "system", None if sys_bad else self.system_device_index, is_loopback=True)
@@ -462,6 +471,10 @@ class DualAudioCaptureEngine:
                 mic_stream.close()
             if sys_stream:
                 sys_stream.close()
-            with PORTAUDIO_LOCK:
-                pa.terminate()
+            if pa is not None:
+                with PORTAUDIO_LOCK:
+                    try:
+                        pa.terminate()
+                    except Exception:
+                        pass
             set_capture_active(False)

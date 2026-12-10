@@ -58,14 +58,19 @@ class WebSocketHub:
         conns = list(self._clients.get(meeting_id) or [])
         if not conns:
             return
-        dead: list[WebSocket] = []
-        for ws in conns:
+        envelope = payload if "meeting_id" in payload else {**payload, "meeting_id": meeting_id}
+
+        async def _send_one(ws: WebSocket) -> WebSocket | None:
             try:
-                await ws.send_json(payload)
+                await asyncio.wait_for(ws.send_json(envelope), timeout=2.0)
+                return None
             except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self.unregister(meeting_id, ws)
+                return ws
+
+        results = await asyncio.gather(*(_send_one(ws) for ws in conns), return_exceptions=True)
+        for res in results:
+            if isinstance(res, WebSocket):
+                self.unregister(meeting_id, res)
 
 
 class ActiveRecordingSession:
@@ -98,9 +103,11 @@ class ActiveRecordingSession:
         )
         self._stt_providers: dict[str, STTProvider] = {}
         self._stt_tasks: list[asyncio.Task] = []
+        self._bg_tasks: set[asyncio.Task] = set()
         self._vad_gates: dict[str, EnergyVADGate] = {}
         self._poll_task: asyncio.Task | None = None
-        self._level_emit_last = 0.0
+        self._level_task: asyncio.Task | None = None
+        self._speaker_cache: dict[tuple[str, str], dict[str, Any]] = {}
         self._mic_level = 0.0
         self._sys_level = 0.0
         self._last_echo_hint = 0.0
@@ -115,6 +122,18 @@ class ActiveRecordingSession:
         self._utts_since_digest = 0
         self._last_digest_mono = time.monotonic()
 
+    def _spawn_bg(self, coro: Any) -> asyncio.Task:
+        t = asyncio.create_task(coro)
+        self._bg_tasks.add(t)
+        t.add_done_callback(self._bg_tasks.discard)
+        return t
+
+    @property
+    def elapsed_duration_sec(self) -> int:
+        if self.paused:
+            return self._base_duration_sec
+        return self._base_duration_sec + max(0, int(time.monotonic() - self._started_mono))
+
     async def start(
         self,
         *,
@@ -124,74 +143,98 @@ class ActiveRecordingSession:
         echo_guard_enabled: bool,
     ) -> dict[str, Any]:
         self.mode = mode
+        self.coalescer.map_mic_single_speaker = mode == "dual"
         meeting = self.manager.repo.get_meeting(self.meeting_id) or {}
         self._base_duration_sec = int(meeting.get("duration_sec") or 0)
-        initial_ms = self._base_duration_sec * 1000
+        initial_ms = max(
+            self._base_duration_sec * 1000,
+            self.manager.repo.get_max_audio_end_ms(self.meeting_id),
+        )
         self._started_mono = time.monotonic()
 
-        # Start local lossless WAV backup tracks
-        if mode in ("mic", "dual"):
-            self.recorder.start_channel("mic", initial_ms)
-        if mode in ("system", "dual"):
-            self.recorder.start_channel("system", initial_ms)
+        try:
+            # Start local lossless WAV backup tracks
+            if mode in ("mic", "dual"):
+                self.recorder.start_channel("mic", initial_ms)
+            if mode in ("system", "dual"):
+                self.recorder.start_channel("system", initial_ms)
 
-        # Open Windows dual-channel PyAudioWPatch capture
-        active_devices = self.capture.start(
-            mode=mode,
-            mic_device_index=mic_device_index,
-            system_device_index=system_device_index,
-            echo_guard_enabled=echo_guard_enabled,
-            initial_timeline_ms=initial_ms,
-        )
-
-        # Connect STT stream(s)
-        stt_settings = self.manager.settings_mgr.current.stt
-        pipe = self.manager.settings_mgr.current.pipeline
-        ctx = self.manager.assembler.assemble(self.meeting_id, recent_limit=2)
-
-        channels_to_open: list[str] = []
-        if mode in ("mic", "dual"):
-            channels_to_open.append("mic")
-        if mode in ("system", "dual"):
-            channels_to_open.append("system")
-
-        for ch in channels_to_open:
-            self._vad_gates[ch] = EnergyVADGate(
-                threshold=pipe.vad_energy_threshold,
-                hold_sec=pipe.vad_silence_hold_sec,
-            )
-            if stt_settings.provider == "mock" or not stt_settings.api_key.strip():
-                self._connection_status[ch] = "offline_backup_only"
-                continue
-
-            provider = self._create_stt_provider(stt_settings.provider)
-            stt_cfg = STTSessionConfig(
-                api_key=stt_settings.api_key,
-                channel=ch,
-                model=stt_settings.rt_model,
-                async_model=stt_settings.async_model,
-                language_hints=stt_settings.language_hints,
-                # On mic channel in dual headphone mode, local user is a single speaker; on system/offline-mic enable diarization
-                enable_speaker_diarization=(
-                    stt_settings.enable_speaker_diarization
-                    and not (mode == "dual" and ch == "mic")
-                ),
-                enable_endpoint_detection=stt_settings.enable_endpoint_detection,
-                topic=meeting.get("topic", ""),
-                domain=meeting.get("domain", ""),
-                context_text=ctx.stt_context_text,
-                terms=ctx.glossary_terms_plain,
-                proxy_url=self.manager.settings_mgr.current.proxy_url,
-                ws_url_override=stt_settings.ws_url_override,
-                api_base_override=stt_settings.api_base_override,
-            )
-            await provider.connect(stt_cfg)
-            self._stt_providers[ch] = provider
-            self._stt_tasks.append(
-                asyncio.create_task(self._consume_stt_events(ch, provider), name=f"stt-evt-{ch}")
+            # Open Windows dual-channel PyAudioWPatch capture off the event loop
+            active_devices = await asyncio.to_thread(
+                self.capture.start,
+                mode=mode,
+                mic_device_index=mic_device_index,
+                system_device_index=system_device_index,
+                echo_guard_enabled=echo_guard_enabled,
+                initial_timeline_ms=initial_ms,
             )
 
-        self._poll_task = asyncio.create_task(self._periodic_housekeeping(), name="session-poll")
+            # Connect STT stream(s)
+            stt_settings = self.manager.settings_mgr.current.stt
+            pipe = self.manager.settings_mgr.current.pipeline
+            ctx = self.manager.assembler.assemble(self.meeting_id, recent_limit=2)
+
+            channels_to_open: list[str] = []
+            if mode in ("mic", "dual"):
+                channels_to_open.append("mic")
+            if mode in ("system", "dual"):
+                channels_to_open.append("system")
+
+            for ch in channels_to_open:
+                self._vad_gates[ch] = EnergyVADGate(
+                    threshold=pipe.vad_energy_threshold,
+                    hold_sec=pipe.vad_silence_hold_sec,
+                )
+                if stt_settings.provider == "mock" or not stt_settings.api_key.strip():
+                    self._connection_status[ch] = "offline_backup_only"
+                    continue
+
+                provider = self._create_stt_provider(stt_settings.provider)
+                stt_cfg = STTSessionConfig(
+                    api_key=stt_settings.api_key,
+                    channel=ch,
+                    model=stt_settings.rt_model,
+                    async_model=stt_settings.async_model,
+                    language_hints=stt_settings.language_hints,
+                    enable_speaker_diarization=(
+                        stt_settings.enable_speaker_diarization
+                        and not (mode == "dual" and ch == "mic")
+                    ),
+                    enable_endpoint_detection=stt_settings.enable_endpoint_detection,
+                    topic=meeting.get("topic", ""),
+                    domain=meeting.get("domain", ""),
+                    context_text=ctx.stt_context_text,
+                    terms=ctx.glossary_terms_plain,
+                    proxy_url=self.manager.settings_mgr.current.proxy_url,
+                    ws_url_override=stt_settings.ws_url_override,
+                    api_base_override=stt_settings.api_base_override,
+                )
+                await provider.connect(stt_cfg)
+                self._stt_providers[ch] = provider
+                self._stt_tasks.append(
+                    asyncio.create_task(self._consume_stt_events(ch, provider), name=f"stt-evt-{ch}")
+                )
+
+            self._poll_task = asyncio.create_task(self._periodic_housekeeping(), name="session-poll")
+            self._level_task = asyncio.create_task(self._level_broadcast_loop(), name="session-levels")
+        except Exception:
+            # Roll back partial resources cleanly on startup failure
+            try:
+                await asyncio.to_thread(self.capture.stop)
+            except Exception:
+                pass
+            for p in list(self._stt_providers.values()):
+                try:
+                    await p.close()
+                except Exception:
+                    pass
+            self._stt_providers.clear()
+            for t in self._stt_tasks:
+                t.cancel()
+            await asyncio.gather(*self._stt_tasks, return_exceptions=True)
+            self._stt_tasks.clear()
+            self.recorder.stop_all()
+            raise
 
         now_iso = datetime.now(timezone.utc).isoformat()
         self.manager.repo.update_meeting(
@@ -238,7 +281,7 @@ class ActiveRecordingSession:
         now = time.monotonic()
         if pkt.echo_risk and not self.capture.echo_guard_enabled and now - self._last_echo_hint > 45.0:
             self._last_echo_hint = now
-            asyncio.create_task(
+            self._spawn_bg(
                 self.manager.broadcast(
                     self.meeting_id,
                     {
@@ -249,33 +292,41 @@ class ActiveRecordingSession:
                 )
             )
 
-        # Forward to STT via gentle VAD gate (keeps speaker diarization embeddings continuous;
-        # do NOT force-finalize on silence so Soniox's own neural endpoint & diarization stay rock-solid)
+        # Forward to STT synchronously (strict frame order, zero redundant asyncio.Task churn)
         provider = self._stt_providers.get(pkt.channel)
         gate = self._vad_gates.get(pkt.channel)
         if provider and gate:
             chunks_to_send, _just_went_silent = gate.feed(pkt.pcm_f32, pkt.pcm16_bytes)
             for chunk in chunks_to_send:
-                asyncio.create_task(provider.send_audio(chunk, timeline_ms=pkt.timeline_ms))
+                provider.enqueue_audio(chunk, timeline_ms=pkt.timeline_ms)
 
-        # Push audio meter levels at ~15fps
-        if now - self._level_emit_last >= 0.065:
-            self._level_emit_last = now
-            dur_sec = self._base_duration_sec + int(now - self._started_mono)
-            asyncio.create_task(
-                self.manager.broadcast(
+    async def _level_broadcast_loop(self) -> None:
+        """Dedicated ~15fps audio meter broadcaster decoupled from audio packet callbacks."""
+        last_sent: tuple[float, float, int] | None = None
+        try:
+            while True:
+                await asyncio.sleep(0.068)
+                mic_lv = 0.0 if self.paused else round(self._mic_level, 3)
+                sys_lv = 0.0 if self.paused else round(self._sys_level, 3)
+                dur_sec = self.elapsed_duration_sec
+                cur = (mic_lv, sys_lv, dur_sec)
+                if cur == last_sent:
+                    continue
+                last_sent = cur
+                await self.manager.broadcast(
                     self.meeting_id,
                     {
                         "type": "audio_levels",
-                        "mic_level": round(self._mic_level, 3),
-                        "system_level": round(self._sys_level, 3),
+                        "mic_level": mic_lv,
+                        "system_level": sys_lv,
                         "recording_sec": dur_sec,
                     },
                 )
-            )
+        except asyncio.CancelledError:
+            pass
 
     def _on_audio_notice(self, message: str) -> None:
-        asyncio.create_task(
+        self._spawn_bg(
             self.manager.broadcast(
                 self.meeting_id,
                 {"type": "system_notice", "level": "info", "message": message},
@@ -307,13 +358,17 @@ class ActiveRecordingSession:
             for item in flushed:
                 await self._commit_coalesced(item)
             if draft:
-                speaker, is_new = self.manager.repo.get_or_create_speaker(
-                    self.meeting_id, draft["channel"], draft["speaker_label"]
-                )
-                if is_new:
-                    await self.manager.broadcast(
-                        self.meeting_id, {"type": "speaker_updated", "speaker": speaker}
+                cache_key = (draft["channel"], draft["speaker_label"])
+                speaker = self._speaker_cache.get(cache_key)
+                if speaker is None:
+                    speaker, is_new = self.manager.repo.get_or_create_speaker(
+                        self.meeting_id, draft["channel"], draft["speaker_label"]
                     )
+                    self._speaker_cache[cache_key] = speaker
+                    if is_new:
+                        await self.manager.broadcast(
+                            self.meeting_id, {"type": "speaker_updated", "speaker": speaker}
+                        )
                 await self.manager.broadcast(
                     self.meeting_id,
                     {
@@ -329,9 +384,10 @@ class ActiveRecordingSession:
             flushed = self.coalescer.mark_endpoint(evt.channel)
             for item in flushed:
                 await self._commit_coalesced(item)
-            await self.manager.broadcast(
-                self.meeting_id, {"type": "utterance_draft", "channel": evt.channel, "raw_text": ""}
-            )
+            if flushed:
+                await self.manager.broadcast(
+                    self.meeting_id, {"type": "utterance_draft", "channel": evt.channel, "raw_text": ""}
+                )
 
     async def _commit_coalesced(self, item: CoalescedUtterance) -> None:
         speaker, is_new = self.manager.repo.get_or_create_speaker(
@@ -377,7 +433,7 @@ class ActiveRecordingSession:
                 self._expert_word_acc = 0
                 self._expert_utt_ids.clear()
                 self._last_advisor_mono = now
-                asyncio.create_task(self._delayed_auto_advisor(ids_copy))
+                self._spawn_bg(self._delayed_auto_advisor(ids_copy))
 
         now = time.monotonic()
         if (
@@ -386,7 +442,7 @@ class ActiveRecordingSession:
         ):
             self._utts_since_digest = 0
             self._last_digest_mono = now
-            asyncio.create_task(self._safe_refresh_digest())
+            self._spawn_bg(self._safe_refresh_digest())
 
     async def _delayed_auto_advisor(self, utterance_ids: list[str]) -> None:
         # Poll cleanly up to 12s until target utterances finish Stage-2 refinement
@@ -427,32 +483,31 @@ class ActiveRecordingSession:
                 if now - last_db_sync >= 10.0:
                     last_db_sync = now
                     self.recorder.flush_all()
-                    dur_sec = self._base_duration_sec + int(now - self._started_mono)
-                    self.manager.repo.update_meeting(self.meeting_id, duration_sec=dur_sec)
-                    # Estimate Soniox streaming cost (~$0.12 / hour = $0.0000333 / sec of sent PCM)
-                    total_sent_sec = sum(
-                        getattr(p, "audio_bytes_sent", 0) / 32000.0
-                        for p in self._stt_providers.values()
-                    )
-                    if total_sent_sec > 0:
-                        # Update gently without double-counting
-                        pass
+                    if not self.paused:
+                        self.manager.repo.update_meeting(
+                            self.meeting_id, duration_sec=self.elapsed_duration_sec
+                        )
         except asyncio.CancelledError:
             pass
 
     async def pause(self) -> None:
+        if self.paused:
+            return
         self.paused = True
         self.capture.pause()
+        dur_sec = self._base_duration_sec + max(0, int(time.monotonic() - self._started_mono))
+        self._base_duration_sec = dur_sec
+        self._started_mono = time.monotonic()
         for item in self.coalescer.flush_all():
             await self._commit_coalesced(item)
         for p in self._stt_providers.values():
             await p.finalize()
         self.recorder.flush_all()
-        dur_sec = self._base_duration_sec + int(time.monotonic() - self._started_mono)
-        self._base_duration_sec = dur_sec
         self.manager.repo.update_meeting(self.meeting_id, status="paused", duration_sec=dur_sec)
 
     async def resume(self) -> None:
+        if not self.paused:
+            return
         self.paused = False
         self._started_mono = time.monotonic()
         self.capture.resume()
@@ -463,28 +518,43 @@ class ActiveRecordingSession:
         self.manager.repo.update_meeting(self.meeting_id, echo_guard_enabled=enabled)
 
     async def stop(self) -> None:
-        self.capture.stop()
-        if self._poll_task:
-            self._poll_task.cancel()
-            try:
-                await self._poll_task
-            except (asyncio.CancelledError, Exception):
-                pass
+        await asyncio.to_thread(self.capture.stop)
+        for t in (self._poll_task, self._level_task):
+            if t:
+                t.cancel()
+        await asyncio.gather(
+            *(t for t in (self._poll_task, self._level_task) if t),
+            return_exceptions=True,
+        )
+        self._poll_task = None
+        self._level_task = None
+
         for item in self.coalescer.flush_all():
             await self._commit_coalesced(item)
         for p in self._stt_providers.values():
             try:
                 await p.finalize()
+            except Exception:
+                pass
+        for p in self._stt_providers.values():
+            try:
                 await p.close()
             except Exception:
                 pass
         for t in self._stt_tasks:
             t.cancel()
+        await asyncio.gather(*self._stt_tasks, return_exceptions=True)
+        self._stt_tasks.clear()
+
+        for t in list(self._bg_tasks):
+            t.cancel()
+        if self._bg_tasks:
+            await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
+            self._bg_tasks.clear()
+
         self.recorder.stop_all()
 
-        dur_sec = self._base_duration_sec + (
-            0 if self.paused else int(time.monotonic() - self._started_mono)
-        )
+        dur_sec = self.elapsed_duration_sec
         self.manager.repo.update_meeting(
             self.meeting_id,
             status="ended",
@@ -538,12 +608,31 @@ class MeetingSessionManager:
             repo=repo, llm_router=self.llm_router, assembler=self.assembler
         )
         self._active_session: ActiveRecordingSession | None = None
+        self._session_lock = asyncio.Lock()
         self._rehearsal_tasks: dict[str, asyncio.Task] = {}
 
     async def broadcast(self, meeting_id: str, payload: dict[str, Any]) -> None:
         await self.ws_hub.broadcast(meeting_id, payload)
 
     async def start_recording(
+        self,
+        meeting_id: str,
+        *,
+        mode: str = "dual",
+        mic_device_index: int | None = None,
+        system_device_index: int | None = None,
+        echo_guard_enabled: bool = False,
+    ) -> dict[str, Any]:
+        async with self._session_lock:
+            return await self._start_recording_unlocked(
+                meeting_id,
+                mode=mode,
+                mic_device_index=mic_device_index,
+                system_device_index=system_device_index,
+                echo_guard_enabled=echo_guard_enabled,
+            )
+
+    async def _start_recording_unlocked(
         self,
         meeting_id: str,
         *,
@@ -566,42 +655,54 @@ class MeetingSessionManager:
         return res
 
     async def pause_recording(self, meeting_id: str) -> None:
-        if self._active_session and self._active_session.meeting_id == meeting_id:
-            await self._active_session.pause()
-        else:
-            # Recover gracefully if meeting was stuck in 'recording' after a restart
-            m = self.repo.get_meeting(meeting_id)
-            if m and m.get("status") == "recording":
-                self.repo.update_meeting(meeting_id, status="paused")
+        async with self._session_lock:
+            if self._active_session and self._active_session.meeting_id == meeting_id:
+                await self._active_session.pause()
+            else:
+                m = self.repo.get_meeting(meeting_id)
+                if m and m.get("status") == "recording":
+                    self.repo.update_meeting(meeting_id, status="paused")
 
     async def resume_recording(self, meeting_id: str) -> None:
-        if self._active_session and self._active_session.meeting_id == meeting_id:
-            await self._active_session.resume()
-        else:
-            # Seamlessly re-open audio & STT session when resuming a paused meeting after restart
-            m = self.repo.get_meeting(meeting_id)
-            if m:
-                prefs = self.settings_mgr.current.audio
-                await self.start_recording(
-                    meeting_id,
-                    mode=m.get("audio_mode") or prefs.default_mode or "dual",
-                    mic_device_index=prefs.mic_device_index,
-                    system_device_index=prefs.system_device_index,
-                    echo_guard_enabled=bool(m.get("echo_guard_enabled", prefs.echo_guard_enabled)),
-                )
+        async with self._session_lock:
+            if self._active_session and self._active_session.meeting_id == meeting_id:
+                await self._active_session.resume()
+            else:
+                m = self.repo.get_meeting(meeting_id)
+                if m:
+                    prefs = self.settings_mgr.current.audio
+                    await self._start_recording_unlocked(
+                        meeting_id,
+                        mode=m.get("audio_mode") or prefs.default_mode or "dual",
+                        mic_device_index=prefs.mic_device_index,
+                        system_device_index=prefs.system_device_index,
+                        echo_guard_enabled=bool(m.get("echo_guard_enabled", prefs.echo_guard_enabled)),
+                    )
 
     async def stop_recording(self, meeting_id: str) -> None:
-        if self._active_session and self._active_session.meeting_id == meeting_id:
-            await self._active_session.stop()
-            self._active_session = None
-        else:
-            m = self.repo.get_meeting(meeting_id)
-            if m and m.get("status") in ("recording", "paused"):
-                self.repo.update_meeting(
-                    meeting_id,
-                    status="ended",
-                    ended_at=datetime.now(timezone.utc).isoformat(),
-                )
+        async with self._session_lock:
+            if self._active_session and self._active_session.meeting_id == meeting_id:
+                await self._active_session.stop()
+                self._active_session = None
+            else:
+                m = self.repo.get_meeting(meeting_id)
+                if m and m.get("status") in ("recording", "paused"):
+                    self.repo.update_meeting(
+                        meeting_id,
+                        status="ended",
+                        ended_at=datetime.now(timezone.utc).isoformat(),
+                    )
+
+    async def cancel_meeting_tasks(self, meeting_id: str) -> None:
+        """Stop recording & cancel any background rehearsal before deleting a meeting."""
+        await self.stop_recording(meeting_id)
+        t = self._rehearsal_tasks.pop(meeting_id, None)
+        if t and not t.done():
+            t.cancel()
+            try:
+                await t
+            except (asyncio.CancelledError, Exception):
+                pass
 
     def set_echo_guard(self, meeting_id: str, enabled: bool) -> None:
         if self._active_session and self._active_session.meeting_id == meeting_id:
@@ -763,7 +864,7 @@ class MeetingSessionManager:
 
     async def import_audio_file(self, meeting_id: str, src_path: Path) -> dict[str, Any]:
         """Convert uploaded audio file to 16kHz WAV, save as segment, and transcribe via Soniox Async."""
-        wav_path = convert_audio_to_16k_wav(src_path, meeting_id)
+        wav_path = await asyncio.to_thread(convert_audio_to_16k_wav, src_path, meeting_id)
         file_bytes = max(0, wav_path.stat().st_size - 44)
         dur_ms = file_bytes // 32
         existing = self.repo.list_audio_segments(meeting_id, channel="system")
@@ -809,7 +910,7 @@ class MeetingSessionManager:
                 language=item.language if item.language in ("en", "zh", "mixed") else "en",
                 status="queued",
             )
-            await self.broadcast(meeting_id, {"type": "utterance_created", "utterance": utt})
+            await self.broadcast(meeting_id, {"type": "utterance_created", "utterance": utt, "speaker": speaker})
             await self.refiner.enqueue(meeting_id, utt["id"])
             created_count += 1
 
@@ -817,9 +918,15 @@ class MeetingSessionManager:
         return {"imported_utterances": created_count, "duration_sec": dur_ms // 1000}
 
     async def shutdown(self) -> None:
-        if self._active_session:
-            await self._active_session.stop()
-            self._active_session = None
-        for t in self._rehearsal_tasks.values():
+        async with self._session_lock:
+            if self._active_session:
+                await self._active_session.stop()
+                self._active_session = None
+        tasks = list(self._rehearsal_tasks.values())
+        self._rehearsal_tasks.clear()
+        for t in tasks:
             t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         await self.refiner.stop()
+        await self.llm_router.aclose()

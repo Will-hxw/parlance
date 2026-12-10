@@ -1,12 +1,9 @@
-import React, { useState } from 'react';
-import { marked } from 'marked';
+import React, { useEffect, useRef, useState } from 'react';
 import { Check, Copy, Download, FileArchive, FileAudio, Loader2, RefreshCw, Sparkles } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { api } from '../api/client';
 import { useMeetingStore } from '../stores/meetingStore';
-
-function renderMarkdownHtml(md: string): string {
-  return marked.parse(md || '', { async: false, breaks: true }) as string;
-}
+import { MarkdownBlock } from './MarkdownBlock';
 
 function formatRecTime(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -60,15 +57,38 @@ export const AdvisorPanel: React.FC = () => {
     setSettings,
     highlightUtterance,
     pushToast,
-  } = useMeetingStore();
+  } = useMeetingStore(
+    useShallow((s) => ({
+      meeting: s.meeting,
+      settings: s.settings,
+      advisorCards: s.advisorCards,
+      latestDigest: s.latestDigest,
+      advisorTab: s.advisorTab,
+      setAdvisorTab: s.setAdvisorTab,
+      setMeeting: s.setMeeting,
+      setSettings: s.setSettings,
+      highlightUtterance: s.highlightUtterance,
+      pushToast: s.pushToast,
+    }))
+  );
 
   const [advisorBusy, setAdvisorBusy] = useState(false);
   const [digestBusy, setDigestBusy] = useState(false);
   const [reviewBusy, setReviewBusy] = useState(false);
   const [archiveBusy, setArchiveBusy] = useState(false);
+  const [audioExportBusy, setAudioExportBusy] = useState(false);
+  const [mdExportBusy, setMdExportBusy] = useState(false);
   const [streamingReview, setStreamingReview] = useState('');
   const [reviewThinking, setReviewThinking] = useState('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const reviewAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      reviewAbortRef.current?.abort();
+      reviewAbortRef.current = null;
+    };
+  }, []);
 
   if (!meeting) return null;
 
@@ -76,6 +96,7 @@ export const AdvisorPanel: React.FC = () => {
 
   const handleToggleAutoPush = async () => {
     if (!settings) return;
+    const prev = settings;
     const next = {
       ...settings,
       pipeline: { ...settings.pipeline, advisor_auto_push: !autoPush },
@@ -83,12 +104,14 @@ export const AdvisorPanel: React.FC = () => {
     setSettings(next);
     try {
       await api.saveSettings({ pipeline: next.pipeline });
-    } catch {
-      // ignore
+    } catch (err) {
+      setSettings(prev);
+      pushToast('error', `切换自动推送失败：${(err as Error).message}`);
     }
   };
 
   const handleTriggerAdvisor = async () => {
+    if (advisorBusy) return;
     setAdvisorBusy(true);
     setAdvisorTab('advisor');
     try {
@@ -101,6 +124,7 @@ export const AdvisorPanel: React.FC = () => {
   };
 
   const handleRefreshDigest = async () => {
+    if (digestBusy) return;
     setDigestBusy(true);
     try {
       await api.refreshDigest(meeting.id);
@@ -112,37 +136,56 @@ export const AdvisorPanel: React.FC = () => {
   };
 
   const handleGenerateReview = async () => {
+    if (reviewBusy) return;
+    const targetMeetingId = meeting.id;
+    reviewAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    reviewAbortRef.current = ctrl;
+
     setReviewBusy(true);
     setStreamingReview('');
     setReviewThinking('');
     try {
       let acc = '';
       let thinkAcc = '';
-      await api.streamReview(meeting.id, (evt) => {
-        if (evt.type === 'thinking') {
-          thinkAcc += String(evt.text || '');
-          setReviewThinking(thinkAcc);
-        } else if (evt.type === 'delta') {
-          acc += String(evt.text || '');
-          setStreamingReview(acc);
-        } else if (evt.type === 'done') {
-          const finalMd = String(evt.review_markdown || acc);
-          setStreamingReview('');
-          setReviewThinking('');
-          setMeeting({ ...meeting, review_markdown: finalMd });
-        } else if (evt.type === 'error') {
-          pushToast('error', String(evt.message || '生成复盘失败'));
-        }
-      });
+      await api.streamReview(
+        targetMeetingId,
+        (evt) => {
+          if (ctrl.signal.aborted) return;
+          if (evt.type === 'thinking') {
+            thinkAcc += String(evt.text || '');
+            setReviewThinking(thinkAcc);
+          } else if (evt.type === 'delta') {
+            acc += String(evt.text || '');
+            setStreamingReview(acc);
+          } else if (evt.type === 'done') {
+            const finalMd = String(evt.review_markdown || acc);
+            const state = useMeetingStore.getState();
+            if (state.activeMeetingId === targetMeetingId && state.meeting) {
+              setMeeting({ ...state.meeting, review_markdown: finalMd });
+            }
+          } else if (evt.type === 'error') {
+            pushToast('error', String(evt.message || '生成复盘失败'));
+          }
+        },
+        ctrl.signal
+      );
     } catch (err) {
-      pushToast('error', (err as Error).message);
+      if ((err as Error).name !== 'AbortError') {
+        pushToast('error', (err as Error).message);
+      }
     } finally {
+      if (reviewAbortRef.current === ctrl) {
+        reviewAbortRef.current = null;
+      }
       setReviewBusy(false);
+      setStreamingReview('');
       setReviewThinking('');
     }
   };
 
   const handleDownloadArchive = async () => {
+    if (archiveBusy) return;
     setArchiveBusy(true);
     try {
       await api.downloadArchiveZip(meeting.id, meeting.title);
@@ -154,10 +197,39 @@ export const AdvisorPanel: React.FC = () => {
     }
   };
 
-  const handleCopyText = (key: string, text: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedKey(key);
-    window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1400);
+  const handleDownloadAudio = async () => {
+    if (audioExportBusy) return;
+    setAudioExportBusy(true);
+    try {
+      await api.downloadMeetingAudio(meeting.id, meeting.title);
+      pushToast('info', '完整录音已开始下载');
+    } catch (err) {
+      pushToast('error', (err as Error).message);
+    } finally {
+      setAudioExportBusy(false);
+    }
+  };
+
+  const handleDownloadMd = async () => {
+    if (mdExportBusy) return;
+    setMdExportBusy(true);
+    try {
+      await api.downloadMeetingMarkdown(meeting.id, meeting.title);
+    } catch (err) {
+      pushToast('error', (err as Error).message);
+    } finally {
+      setMdExportBusy(false);
+    }
+  };
+
+  const handleCopyText = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1400);
+    } catch {
+      pushToast('error', '复制失败，请手动选中复制');
+    }
   };
 
   return (
@@ -558,32 +630,26 @@ export const AdvisorPanel: React.FC = () => {
                 <span>{archiveBusy ? '打包中…' : '打包 ZIP'}</span>
               </button>
 
-              <a
-                href={`/api/meetings/${meeting.id}/export/audio`}
-                className="tactile btn-surface inline-flex h-8.5 items-center gap-1 rounded-[10px] px-2.5 text-[12px] font-medium no-underline"
+              <button
+                type="button"
+                disabled={audioExportBusy}
+                onClick={handleDownloadAudio}
+                className="tactile btn-surface inline-flex h-8.5 items-center gap-1 rounded-[10px] px-2.5 text-[12px] font-medium"
               >
-                <FileAudio size={12} /> MP3
-              </a>
+                {audioExportBusy ? <Loader2 size={12} className="animate-spin" /> : <FileAudio size={12} />} MP3
+              </button>
 
-              <a
-                href={`/api/meetings/${meeting.id}/export?format=md`}
-                className="tactile btn-surface inline-flex h-8.5 items-center gap-1 rounded-[10px] px-2.5 text-[12px] font-medium no-underline"
+              <button
+                type="button"
+                disabled={mdExportBusy}
+                onClick={handleDownloadMd}
+                className="tactile btn-surface inline-flex h-8.5 items-center gap-1 rounded-[10px] px-2.5 text-[12px] font-medium"
               >
-                <Download size={12} /> MD
-              </a>
+                {mdExportBusy ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />} MD
+              </button>
             </div>
 
-            {streamingReview || meeting.review_markdown ? (
-              <div
-                className="prose-editorial rounded-[16px] p-4"
-                style={{
-                  background: streamingReview ? 'var(--selected-fill)' : 'var(--surface)',
-                }}
-                dangerouslySetInnerHTML={{
-                  __html: renderMarkdownHtml(streamingReview || meeting.review_markdown),
-                }}
-              />
-            ) : reviewBusy ? (
+            {reviewBusy && !streamingReview && (
               <div
                 className="space-y-1.5 rounded-[16px] p-4"
                 style={{ background: 'var(--selected-fill)', color: 'var(--selected-ink)' }}
@@ -598,14 +664,25 @@ export const AdvisorPanel: React.FC = () => {
                   </p>
                 )}
               </div>
-            ) : (
+            )}
+
+            {streamingReview || meeting.review_markdown ? (
+              <div
+                className="rounded-[16px] p-4"
+                style={{
+                  background: streamingReview ? 'var(--selected-fill)' : 'var(--surface)',
+                }}
+              >
+                <MarkdownBlock content={streamingReview || meeting.review_markdown} />
+              </div>
+            ) : !reviewBusy ? (
               <div
                 className="rounded-[16px] p-7 text-center text-[13px]"
                 style={{ background: 'var(--surface)', color: 'var(--ink-muted)' }}
               >
                 点击上方按钮生成结构化复盘
               </div>
-            )}
+            ) : null}
           </div>
         )}
       </div>

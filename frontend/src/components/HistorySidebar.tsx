@@ -1,11 +1,22 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useMeetingStore } from '../stores/meetingStore';
 
 function formatDuration(sec: number): string {
   const m = Math.floor(sec / 60);
   const s = sec % 60;
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function formatLocalDateTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(5, 16).replace('T', ' ');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${mm}-${dd} ${hh}:${mi}`;
 }
 
 export const HistorySidebar: React.FC = () => {
@@ -16,23 +27,52 @@ export const HistorySidebar: React.FC = () => {
     createAndSelectMeeting,
     deleteMeetingById,
     pushToast,
-  } = useMeetingStore();
+  } = useMeetingStore(
+    useShallow((s) => ({
+      meetings: s.meetings,
+      activeMeetingId: s.activeMeetingId,
+      selectMeeting: s.selectMeeting,
+      createAndSelectMeeting: s.createAndSelectMeeting,
+      deleteMeetingById: s.deleteMeetingById,
+      pushToast: s.pushToast,
+    }))
+  );
+
+  const [creating, setCreating] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const handleCreate = async () => {
+    if (creating) return;
+    setCreating(true);
     try {
       await createAndSelectMeeting();
     } catch (err) {
       pushToast('error', (err as Error).message);
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleSelect = async (id: string) => {
+    if (id === activeMeetingId) return;
+    try {
+      await selectMeeting(id);
+    } catch (err) {
+      pushToast('error', `切换会议失败：${(err as Error).message}`);
     }
   };
 
   const handleDelete = async (e: React.MouseEvent, id: string, title: string) => {
     e.stopPropagation();
+    if (deletingId) return;
     if (!window.confirm(`删除「${title}」？`)) return;
+    setDeletingId(id);
     try {
       await deleteMeetingById(id);
     } catch (err) {
       pushToast('error', (err as Error).message);
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -46,6 +86,7 @@ export const HistorySidebar: React.FC = () => {
           历史
         </span>
         <button
+          disabled={creating}
           onClick={handleCreate}
           className="tactile btn-surface inline-flex h-7 items-center gap-1 rounded-[9px] px-2.5 text-[12px] font-medium"
         >
@@ -59,7 +100,7 @@ export const HistorySidebar: React.FC = () => {
           return (
             <div
               key={m.id}
-              onClick={() => selectMeeting(m.id)}
+              onClick={() => handleSelect(m.id)}
               className="group cursor-pointer rounded-[12px] px-3 py-2.5 transition-colors"
               style={{
                 background: active ? 'var(--selected-fill)' : 'transparent',
@@ -73,9 +114,10 @@ export const HistorySidebar: React.FC = () => {
                   {m.title}
                 </p>
                 <button
+                  disabled={deletingId === m.id}
                   onClick={(e) => handleDelete(e, m.id, m.title)}
                   title="删除"
-                  className="opacity-0 transition group-hover:opacity-100"
+                  className="opacity-0 transition group-hover:opacity-100 focus-visible:opacity-100"
                   style={{ color: 'var(--ink-muted)' }}
                 >
                   <Trash2 size={12} />
@@ -85,7 +127,7 @@ export const HistorySidebar: React.FC = () => {
                 className="font-mono-meta mt-1 flex items-center gap-2 text-[10.5px]"
                 style={{ color: 'var(--ink-muted)' }}
               >
-                <span>{m.created_at.slice(5, 16).replace('T', ' ')}</span>
+                <span>{formatLocalDateTime(m.created_at)}</span>
                 <span>{formatDuration(m.duration_sec || 0)}</span>
               </div>
             </div>

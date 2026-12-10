@@ -1,11 +1,14 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Copy, Loader2, PlugZap, X, XCircle } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { api } from '../api/client';
 import { useMeetingStore } from '../stores/meetingStore';
 import type { AppSettings, LLMSlotConfig } from '../types/meeting';
 import { SelectPicker } from './SelectPicker';
 
 type SlotKey = 'llm_refine' | 'llm_advisor' | 'llm_vision' | 'llm_audio';
+type DraftSlotConfig = LLMSlotConfig & { clone_key_from?: SlotKey };
+type DraftSettings = Omit<AppSettings, SlotKey> & Record<SlotKey, DraftSlotConfig>;
 
 const SLOT_META: { key: SlotKey; title: string; hint: string }[] = [
   { key: 'llm_refine', title: '1. 纠偏意译', hint: '左列时间线 · 推荐 deepseek-flash' },
@@ -16,9 +19,19 @@ const SLOT_META: { key: SlotKey; title: string; hint: string }[] = [
 
 export const SettingsModal: React.FC = () => {
   const { settings, llmPresets, sttPresets, setSettings, toggleSettings, pushToast } =
-    useMeetingStore();
+    useMeetingStore(
+      useShallow((s) => ({
+        settings: s.settings,
+        llmPresets: s.llmPresets,
+        sttPresets: s.sttPresets,
+        setSettings: s.setSettings,
+        toggleSettings: s.toggleSettings,
+        pushToast: s.pushToast,
+      }))
+    );
 
-  const [draft, setDraft] = useState<AppSettings | null>(null);
+  const [draft, setDraft] = useState<DraftSettings | null>(null);
+  const initializedRef = useRef(false);
   const [tab, setTab] = useState<'stt' | 'llm' | 'pipeline'>('stt');
   const [saving, setSaving] = useState(false);
   const [testResults, setTestResults] = useState<
@@ -26,39 +39,63 @@ export const SettingsModal: React.FC = () => {
   >({});
 
   useEffect(() => {
-    if (settings) {
+    if (settings && !initializedRef.current) {
+      initializedRef.current = true;
       setDraft(JSON.parse(JSON.stringify(settings)));
     }
   }, [settings]);
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') toggleSettings(false);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [toggleSettings]);
+
   if (!draft) return null;
 
-  const updateSlot = (slotKey: SlotKey, patch: Partial<LLMSlotConfig>) => {
-    setDraft((prev) =>
-      prev ? { ...prev, [slotKey]: { ...prev[slotKey], ...patch } } : prev
-    );
+  const updateSlot = (slotKey: SlotKey, patch: Partial<DraftSlotConfig>) => {
+    setDraft((prev) => {
+      if (!prev) return prev;
+      const nextSlot: DraftSlotConfig = { ...prev[slotKey], ...patch };
+      if ('api_key' in patch && !('clone_key_from' in patch)) {
+        delete nextSlot.clone_key_from;
+      }
+      return { ...prev, [slotKey]: nextSlot };
+    });
   };
 
   const applyPresetToSlot = (slotKey: SlotKey, presetId: string) => {
     const p = llmPresets.find((x) => x.id === presetId) as
       | {
           id: string;
+          name: string;
           protocol: 'openai' | 'gemini' | 'anthropic';
           base_url: string;
           models: string[];
         }
       | undefined;
     if (!p) return;
+    const prevSlot = draft[slotKey];
+    const providerChanged = prevSlot.provider !== p.id;
+    const keyIsMasked = prevSlot.api_key.includes('****');
     updateSlot(slotKey, {
       provider: p.id,
       protocol: p.protocol,
       base_url: p.base_url,
       model: p.models[0] || '',
+      // Clear stale masked key from the previous provider so users never accidentally send DeepSeek key to MiniMax!
+      ...(providerChanged && keyIsMasked ? { api_key: '', has_api_key: false } : {}),
     });
+    if (providerChanged && keyIsMasked) {
+      pushToast('warning', `已切换为 ${p.name}，请填入该厂商的 API Key`);
+    }
   };
 
   const cloneRefineToAdvisorAndVision = () => {
     const src = draft.llm_refine;
+    const isMasked = src.api_key.includes('****');
     setDraft({
       ...draft,
       llm_advisor: {
@@ -67,6 +104,7 @@ export const SettingsModal: React.FC = () => {
         protocol: src.protocol,
         base_url: src.base_url,
         api_key: src.api_key,
+        ...(isMasked ? { clone_key_from: 'llm_refine' as const } : {}),
       },
       llm_vision: {
         ...draft.llm_vision,
@@ -75,9 +113,10 @@ export const SettingsModal: React.FC = () => {
         base_url: src.base_url,
         api_key: src.api_key,
         model: src.model,
+        ...(isMasked ? { clone_key_from: 'llm_refine' as const } : {}),
       },
     });
-    pushToast('info', '已复用 Key 到槽位 2 与槽位 3');
+    pushToast('info', '已复用槽位 1 Key 到槽位 2 与槽位 3（点击保存生效）');
   };
 
   const handleTestSTT = async () => {
@@ -110,9 +149,21 @@ export const SettingsModal: React.FC = () => {
   };
 
   const handleSave = async () => {
+    if (saving) return;
     setSaving(true);
     try {
-      const res = await api.saveSettings(draft);
+      const clamp = (v: number, lo: number, hi: number, fallback: number) =>
+        Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : fallback;
+      const sanitized = {
+        ...draft,
+        pipeline: {
+          ...draft.pipeline,
+          coalesce_sentence_pause_sec: clamp(draft.pipeline.coalesce_sentence_pause_sec, 0.6, 5, 1.5),
+          coalesce_incomplete_pause_sec: clamp(draft.pipeline.coalesce_incomplete_pause_sec, 1.0, 6, 2.6),
+          advisor_cooldown_sec: clamp(Math.round(draft.pipeline.advisor_cooldown_sec), 20, 300, 60),
+        },
+      };
+      const res = await api.saveSettings(sanitized);
       setSettings(res.settings);
       pushToast('info', '设置已保存');
       toggleSettings(false);
@@ -498,6 +549,32 @@ export const SettingsModal: React.FC = () => {
                   menuClassName="w-full"
                 />
               </div>
+
+              <label
+                className="flex cursor-pointer items-center justify-between gap-3 rounded-[12px] px-3.5 py-2.5 sm:col-span-2"
+                style={{ background: 'var(--bg-canvas)' }}
+              >
+                <div className="min-w-0">
+                  <div className="text-[12.5px] font-medium">左栏翻译深度思考</div>
+                  <div className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                    默认关闭（约 1 秒极速顺句与意译）；开启后耗时约 3–5 秒，适合极重口音场景
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={Boolean(draft.pipeline.refine_thinking)}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      pipeline: {
+                        ...draft.pipeline,
+                        refine_thinking: e.target.checked,
+                      },
+                    })
+                  }
+                  className="h-4 w-4 shrink-0 accent-[var(--selected-badge)]"
+                />
+              </label>
             </div>
           )}
         </div>

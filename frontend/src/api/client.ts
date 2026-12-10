@@ -18,15 +18,108 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
-    try {
-      const body = await res.json();
-      detail = body.detail || body.message || detail;
-    } catch {
-      detail = (await res.text()) || detail;
+    const raw = await res.text().catch(() => '');
+    if (raw) {
+      try {
+        const body = JSON.parse(raw);
+        detail = body?.detail || body?.message || raw;
+      } catch {
+        detail = raw.slice(0, 240);
+      }
     }
     throw new Error(detail);
   }
   return res.json() as Promise<T>;
+}
+
+async function readSSEStream(
+  res: Response,
+  onEvent: (evt: { type: string; [key: string]: unknown }) => void
+): Promise<void> {
+  if (!res.body) return;
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+
+  const dispatchBlock = (block: string) => {
+    const dataLines = block
+      .split(/\r?\n/)
+      .filter((l) => l.startsWith('data:'))
+      .map((l) => l.slice(5).trim());
+    if (dataLines.length === 0) return;
+    try {
+      onEvent(JSON.parse(dataLines.join('\n')));
+    } catch {
+      // ignore malformed chunk
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop() || '';
+      for (const block of parts) {
+        dispatchBlock(block);
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      dispatchBlock(buffer);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function downloadFileFromApi(
+  url: string,
+  method: 'GET' | 'POST',
+  fallbackFilename: string,
+  errorPrefix: string
+): Promise<void> {
+  const res = await fetch(url, { method });
+  if (!res.ok) {
+    let msg = `${errorPrefix} (HTTP ${res.status})`;
+    const raw = await res.text().catch(() => '');
+    if (raw) {
+      try {
+        const errJson = JSON.parse(raw);
+        if (errJson?.detail) msg = String(errJson.detail);
+      } catch {
+        msg = raw.slice(0, 200);
+      }
+    }
+    throw new Error(msg);
+  }
+  const cd = res.headers.get('content-disposition') || '';
+  let filename = fallbackFilename;
+  const utf8Match = cd.match(/filename\*=UTF-8''([^;]+)/i);
+  if (utf8Match?.[1]) {
+    try {
+      filename = decodeURIComponent(utf8Match[1]);
+    } catch {
+      // fallback
+    }
+  }
+  const blob = await res.blob();
+  const objUrl = window.URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  try {
+    a.href = objUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+  } finally {
+    a.remove();
+    window.setTimeout(() => window.URL.revokeObjectURL(objUrl), 10000);
+  }
 }
 
 export const api = {
@@ -239,92 +332,73 @@ export const api = {
     }),
   async streamReview(
     meetingId: string,
-    onEvent: (evt: { type: string; [key: string]: unknown }) => void
+    onEvent: (evt: { type: string; [key: string]: unknown }) => void,
+    signal?: AbortSignal
   ): Promise<void> {
     const res = await fetch(`/api/meetings/${meetingId}/review/stream`, {
       method: 'POST',
+      signal,
     });
     if (!res.ok || !res.body) {
-      throw new Error(`生成复盘失败 (HTTP ${res.status})`);
+      const raw = await res.text().catch(() => '');
+      throw new Error(raw || `生成复盘失败 (HTTP ${res.status})`);
     }
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder('utf-8');
-    let buffer = '';
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const parts = buffer.split('\n\n');
-      buffer = parts.pop() || '';
-      for (const block of parts) {
-        const line = block.trim();
-        if (!line.startsWith('data:')) continue;
-        try {
-          onEvent(JSON.parse(line.slice(5).trim()));
-        } catch {
-          // ignore partial parse
-        }
-      }
-    }
+    await readSSEStream(res, onEvent);
   },
   async downloadArchiveZip(meetingId: string, filenameHint: string): Promise<void> {
-    const res = await fetch(`/api/meetings/${meetingId}/export/archive`, {
-      method: 'POST',
-    });
-    if (!res.ok) {
-      let msg = `打包导出失败 (HTTP ${res.status})`;
-      try {
-        const errJson = await res.json();
-        if (errJson?.detail) msg = String(errJson.detail);
-      } catch {
-        // ignore
-      }
-      throw new Error(msg);
-    }
-    const blob = await res.blob();
-    const url = window.URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${filenameHint.replace(/[\\/:*?"<>|]/g, '_').slice(0, 48) || 'meeting'}_会议档案.zip`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.URL.revokeObjectURL(url);
+    const safe = filenameHint.replace(/[\\/:*?"<>|]/g, '_').slice(0, 48) || 'meeting';
+    await downloadFileFromApi(
+      `/api/meetings/${meetingId}/export/archive`,
+      'POST',
+      `${safe}_会议档案.zip`,
+      '打包导出失败'
+    );
+  },
+  async downloadMeetingAudio(meetingId: string, filenameHint: string): Promise<void> {
+    const safe = filenameHint.replace(/[\\/:*?"<>|]/g, '_').slice(0, 48) || 'meeting';
+    await downloadFileFromApi(
+      `/api/meetings/${meetingId}/export/audio`,
+      'GET',
+      `${safe}_完整录音.mp3`,
+      '导出录音失败'
+    );
+  },
+  async downloadMeetingMarkdown(meetingId: string, filenameHint: string): Promise<void> {
+    const safe = filenameHint.replace(/[\\/:*?"<>|]/g, '_').slice(0, 48) || 'meeting';
+    await downloadFileFromApi(
+      `/api/meetings/${meetingId}/export?format=md`,
+      'GET',
+      `${safe}.md`,
+      '导出 Markdown 失败'
+    );
   },
 
   // Streaming copilot chat over SSE
   async streamChat(
     meetingId: string,
     payload: { content: string; image_path?: string; quoted_utterance_id?: string },
-    onEvent: (evt: { type: string; [key: string]: unknown }) => void
+    onEvent: (evt: { type: string; [key: string]: unknown }) => void,
+    signal?: AbortSignal
   ): Promise<void> {
     const res = await fetch(`/api/meetings/${meetingId}/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      signal,
     });
     if (!res.ok || !res.body) {
-      throw new Error(`发送失败 (HTTP ${res.status})`);
-    }
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder('utf-8');
-    let buffer = '';
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const parts = buffer.split('\n\n');
-      buffer = parts.pop() || '';
-      for (const block of parts) {
-        const line = block.trim();
-        if (!line.startsWith('data:')) continue;
+      const raw = await res.text().catch(() => '');
+      let msg = `发送失败 (HTTP ${res.status})`;
+      if (raw) {
         try {
-          onEvent(JSON.parse(line.slice(5).trim()));
+          msg = JSON.parse(raw)?.detail || msg;
         } catch {
-          // ignore partial parse
+          msg = raw.slice(0, 200);
         }
       }
+      throw new Error(msg);
     }
+    await readSSEStream(res, onEvent);
   },
   // Settings & diagnostics
   getSettings: () =>
@@ -363,11 +437,11 @@ export class MeetingWebSocketClient {
   private backoffMs = 1000;
   private reconnectTimer: number | null = null;
   private pingTimer: number | null = null;
-  private onMessage: (msg: Record<string, unknown>) => void;
+  private onMessage: (msg: Record<string, unknown>, sourceMeetingId: string) => void;
   private onStatus: (connected: boolean) => void;
 
   constructor(
-    onMessage: (msg: Record<string, unknown>) => void,
+    onMessage: (msg: Record<string, unknown>, sourceMeetingId: string) => void,
     onStatus: (connected: boolean) => void
   ) {
     this.onMessage = onMessage;
@@ -382,43 +456,59 @@ export class MeetingWebSocketClient {
     this._open();
   }
 
+  private _clearPing() {
+    if (this.pingTimer !== null) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+  }
+
   private _open() {
     if (this.closed || !this.meetingId) return;
+    const boundMeetingId = this.meetingId;
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${proto}//${window.location.host}/ws/meetings/${this.meetingId}`;
+    const url = `${proto}//${window.location.host}/ws/meetings/${boundMeetingId}`;
     const ws = new WebSocket(url);
     this.ws = ws;
 
     ws.onopen = () => {
+      if (this.ws !== ws || this.closed) return;
       this.backoffMs = 1000;
       this.onStatus(true);
+      this._clearPing();
       this.pingTimer = window.setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) ws.send('ping');
+        if (this.ws === ws && ws.readyState === WebSocket.OPEN) {
+          ws.send('ping');
+        }
       }, 20000);
     };
 
     ws.onmessage = (ev) => {
+      if (this.ws !== ws || this.closed) return;
       if (ev.data === 'pong') return;
       try {
-        this.onMessage(JSON.parse(ev.data));
+        this.onMessage(JSON.parse(ev.data), boundMeetingId);
       } catch {
         // ignore non-json
       }
     };
 
     ws.onclose = () => {
+      if (this.ws !== ws) return;
+      this.ws = null;
       this.onStatus(false);
-      if (this.pingTimer) {
-        clearInterval(this.pingTimer);
-        this.pingTimer = null;
-      }
+      this._clearPing();
       if (!this.closed) {
+        if (this.reconnectTimer !== null) {
+          clearTimeout(this.reconnectTimer);
+        }
         this.reconnectTimer = window.setTimeout(() => this._open(), this.backoffMs);
         this.backoffMs = Math.min(10000, this.backoffMs * 2);
       }
     };
 
     ws.onerror = () => {
+      if (this.ws !== ws) return;
       try {
         ws.close();
       } catch {
@@ -429,21 +519,24 @@ export class MeetingWebSocketClient {
 
   disconnect() {
     this.closed = true;
-    if (this.reconnectTimer) {
+    if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (this.pingTimer) {
-      clearInterval(this.pingTimer);
-      this.pingTimer = null;
-    }
+    this._clearPing();
     if (this.ws) {
+      const oldWs = this.ws;
+      this.ws = null;
+      // Detach handlers BEFORE closing so stale onclose never kills the next connection
+      oldWs.onopen = null;
+      oldWs.onmessage = null;
+      oldWs.onclose = null;
+      oldWs.onerror = null;
       try {
-        this.ws.close();
+        oldWs.close();
       } catch {
         // ignore
       }
-      this.ws = null;
     }
     this.onStatus(false);
   }

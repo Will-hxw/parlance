@@ -9,6 +9,12 @@ from dataclasses import dataclass, field
 from app.stt.base import STTToken
 
 _STRONG_END_PUNCT = set(".?!。？！")
+_CLAUSE_PUNCT = set(".?!。？！,;，；、")
+_FILLER_ONLY_RE = re.compile(
+    r"^[\s.,?!。，？！、…—\-~]+$|"
+    r"^(?:uh+|um+|er+|ah+|oh+|hm+|mm+[\-\s]?hm+|yeah|yep|okay|ok|呃+|嗯+|啊+|哦+|哎+|唉+|好+|行+|对+|是+|那个|就是|然后)[\s.,?!。，？！、…—\-~]*$",
+    re.IGNORECASE,
+)
 _INCOMPLETE_TAILS_EN = {
     "and", "but", "or", "so", "because", "that", "which", "who", "where",
     "when", "if", "although", "though", "while", "with", "for", "to", "of",
@@ -50,16 +56,37 @@ def _looks_incomplete(text: str) -> bool:
     return True
 
 
+def _is_pure_filler_noise(text: str) -> bool:
+    s = text.strip()
+    if not s:
+        return True
+    if _FILLER_ONLY_RE.match(s):
+        return True
+    en_w, zh_c = _count_words_and_chars(s)
+    return (en_w + zh_c) <= 1 and s.lower() in {"uh", "um", "er", "ah", "mm", "嗯", "呃", "啊", "哦", "哎"}
+
+
+def _ends_at_clean_boundary(text: str) -> bool:
+    s = text.rstrip()
+    return bool(s) and s[-1] in _CLAUSE_PUNCT
+
+
 def _is_punct_or_space(text: str) -> bool:
     return not any(ch.isalnum() or "\u4e00" <= ch <= "\u9fff" for ch in text)
 
 
-def _join_tokens(existing: str, addition: str) -> str:
-    if not existing:
-        return addition.strip()
+def _join_tokens(existing: str, addition: str, *, is_subword: bool = False) -> str:
     if not addition:
         return existing
-    # Smart spacing between Latin tokens without adding double spaces or breaking CJK
+    if is_subword:
+        # Subword BPE tokens (e.g. Soniox) already carry exact leading spaces between words;
+        # preserve verbatim so words like "Ok"+"ay" or "transl"+"ate" are NEVER split with spaces!
+        if not existing:
+            return addition.lstrip()
+        return f"{existing}{addition}"
+    if not existing:
+        return addition.strip()
+    # Phrase-level STT: add a space only between two ASCII words when no space is already present
     need_space = (
         existing[-1].isascii()
         and existing[-1].isalnum()
@@ -67,8 +94,8 @@ def _join_tokens(existing: str, addition: str) -> str:
         and addition[0].isalnum()
     )
     if need_space:
-        return f"{existing} {addition}".strip()
-    return f"{existing}{addition}".strip()
+        return f"{existing} {addition}"
+    return f"{existing}{addition}"
 
 
 @dataclass
@@ -111,12 +138,14 @@ class UtteranceCoalescer:
         max_words: int = 160,
         max_chars: int = 300,
         max_duration_sec: float = 24.0,
+        map_mic_single_speaker: bool = True,
     ) -> None:
         self.sentence_pause_sec = sentence_pause_sec
         self.incomplete_pause_sec = incomplete_pause_sec
         self.max_words = max_words
         self.max_chars = max_chars
         self.max_duration_sec = max_duration_sec
+        self.map_mic_single_speaker = map_mic_single_speaker
         self._slots: dict[str, _ChannelSlot] = {}
 
     def _slot(self, channel: str) -> _ChannelSlot:
@@ -138,9 +167,13 @@ class UtteranceCoalescer:
         slot = self._slot(channel)
         flushed: list[CoalescedUtterance] = []
         interim_parts: list[str] = []
+        interim_is_subword = False
 
         for tk in tokens:
-            spk = "mic_local" if channel == "mic" and tk.speaker in ("", "1", "mic_local") else (tk.speaker or "1")
+            if channel == "mic" and self.map_mic_single_speaker and tk.speaker in ("", "1", "mic_local"):
+                spk = "mic_local"
+            else:
+                spk = tk.speaker or "1"
             if tk.is_final:
                 # Ignore spurious speaker-ID flip on pure punctuation / whitespace tokens
                 if slot.final_text and slot.speaker_label and spk != slot.speaker_label:
@@ -148,31 +181,50 @@ class UtteranceCoalescer:
                         spk = slot.speaker_label
                     else:
                         # Rule 1: Genuine speaker switch -> flush prior speaker immediately
-                        flushed.append(self._pop_slot(channel, slot))
+                        popped = self._pop_slot(channel, slot)
+                        if popped:
+                            flushed.append(popped)
 
                 if not slot.final_text:
                     slot.speaker_label = spk
                     slot.language_hint = tk.language or "en"
                     slot.start_ms = tk.start_ms
-                slot.final_text = _join_tokens(slot.final_text, tk.text)
+                slot.final_text = _join_tokens(slot.final_text, tk.text, is_subword=tk.is_subword)
                 slot.end_ms = max(slot.end_ms, tk.end_ms)
                 slot.last_activity_mono = now
                 slot.endpoint_seen = False
 
-                # Rule 3: Hard length / duration ceiling
+                # Rule 3: Soft ceiling -> flush cleanly at next punctuation boundary so sentences
+                # are never sliced mid-word; hard ceiling (max_duration + 8s) as absolute safety net.
                 en_w, zh_c = _count_words_and_chars(slot.final_text)
                 dur_sec = max(0.0, (slot.end_ms - slot.start_ms) / 1000.0)
-                if en_w >= self.max_words or zh_c >= self.max_chars or dur_sec >= self.max_duration_sec:
-                    flushed.append(self._pop_slot(channel, slot))
+                soft_hit = (
+                    en_w >= max(60, int(self.max_words * 0.72))
+                    or zh_c >= max(110, int(self.max_chars * 0.65))
+                    or dur_sec >= max(12.0, self.max_duration_sec * 0.75)
+                )
+                hard_hit = (
+                    en_w >= int(self.max_words * 1.25)
+                    or zh_c >= int(self.max_chars * 1.25)
+                    or dur_sec >= (self.max_duration_sec + 8.0)
+                )
+                if hard_hit or (soft_hit and _ends_at_clean_boundary(slot.final_text)):
+                    popped = self._pop_slot(channel, slot)
+                    if popped:
+                        flushed.append(popped)
             else:
                 interim_parts.append(tk.text)
+                if tk.is_subword:
+                    interim_is_subword = True
                 if not slot.speaker_label:
                     slot.speaker_label = spk
                     slot.start_ms = tk.start_ms
                 slot.last_activity_mono = now
 
-        slot.draft_text = "".join(interim_parts).strip()
-        combined_draft = _join_tokens(slot.final_text, slot.draft_text)
+        slot.draft_text = "".join(interim_parts)
+        combined_draft = _join_tokens(
+            slot.final_text, slot.draft_text, is_subword=interim_is_subword
+        ).strip()
         draft_snapshot = None
         if combined_draft:
             draft_snapshot = {
@@ -185,7 +237,7 @@ class UtteranceCoalescer:
         return flushed, draft_snapshot
 
     def mark_endpoint(self, channel: str, now_mono: float | None = None) -> list[CoalescedUtterance]:
-        """Handle STT endpoint marker. Flush immediately if sentence looks complete & substantial."""
+        """Handle STT endpoint marker. Only flush immediately when utterance is genuinely substantial."""
         now = now_mono if now_mono is not None else time.monotonic()
         slot = self._slot(channel)
         slot.endpoint_seen = True
@@ -193,9 +245,11 @@ class UtteranceCoalescer:
         if not slot.final_text:
             return []
         en_w, zh_c = _count_words_and_chars(slot.final_text)
-        # If it ends with strong punctuation and has enough substance (>= 8 words or >= 12 Chinese chars), flush quickly
-        if not _looks_incomplete(slot.final_text) and (en_w >= 8 or zh_c >= 12):
-            return [self._pop_slot(channel, slot)]
+        # Require a substantial complete thought (>= 22 English words or >= 36 Chinese chars)
+        # before eager endpoint flush; shorter fragments wait for the pause window to coalesce cleanly.
+        if not _looks_incomplete(slot.final_text) and (en_w >= 22 or zh_c >= 36):
+            popped = self._pop_slot(channel, slot)
+            return [popped] if popped else []
         slot.last_activity_mono = now
         return []
 
@@ -215,7 +269,9 @@ class UtteranceCoalescer:
             if slot.endpoint_seen:
                 threshold = min(threshold, self.sentence_pause_sec)
             if idle >= threshold:
-                flushed.append(self._pop_slot(ch, slot))
+                popped = self._pop_slot(ch, slot)
+                if popped:
+                    flushed.append(popped)
         return flushed
 
     def flush_all(self) -> list[CoalescedUtterance]:
@@ -227,24 +283,33 @@ class UtteranceCoalescer:
                 slot.final_text = slot.draft_text
                 slot.draft_text = ""
             if slot.final_text:
-                flushed.append(self._pop_slot(ch, slot))
+                popped = self._pop_slot(ch, slot)
+                if popped:
+                    flushed.append(popped)
         return flushed
 
-    def _pop_slot(self, channel: str, slot: _ChannelSlot) -> CoalescedUtterance:
+    def _pop_slot(self, channel: str, slot: _ChannelSlot) -> CoalescedUtterance | None:
         text = slot.final_text.strip()
         lang = _detect_dominant_language(text, slot.language_hint)
-        out = CoalescedUtterance(
-            channel=channel,
-            speaker_label=slot.speaker_label or ("mic_local" if channel == "mic" else "1"),
-            language=lang,
-            text=text,
-            start_ms=slot.start_ms,
-            end_ms=max(slot.end_ms, slot.start_ms + 500),
-        )
+        speaker_label = slot.speaker_label or ("mic_local" if channel == "mic" else "1")
+        start_ms = slot.start_ms
+        end_ms = max(slot.end_ms, slot.start_ms + 500)
+
         slot.final_text = ""
         slot.draft_text = ""
         slot.speaker_label = ""
         slot.start_ms = 0
         slot.end_ms = 0
         slot.endpoint_seen = False
-        return out
+
+        if not text or _is_pure_filler_noise(text):
+            return None
+
+        return CoalescedUtterance(
+            channel=channel,
+            speaker_label=speaker_label,
+            language=lang,
+            text=text,
+            start_ms=start_ms,
+            end_ms=end_ms,
+        )

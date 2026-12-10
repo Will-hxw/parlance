@@ -39,6 +39,10 @@ export function SelectPicker<T extends string | number = string>({
   const rootRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    if (disabled) setOpen(false);
+  }, [disabled]);
+
+  useEffect(() => {
     if (!open) return;
     const onOutside = (e: MouseEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
@@ -46,13 +50,16 @@ export function SelectPicker<T extends string | number = string>({
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setOpen(false);
+      }
     };
     document.addEventListener('mousedown', onOutside);
-    document.addEventListener('keydown', onKey);
+    document.addEventListener('keydown', onKey, true);
     return () => {
       document.removeEventListener('mousedown', onOutside);
-      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('keydown', onKey, true);
     };
   }, [open]);
 
@@ -84,34 +91,40 @@ export function SelectPicker<T extends string | number = string>({
           } ${menuClassName}`}
           style={{ background: 'var(--bg-canvas)' }}
         >
-          {options.map((opt) => {
-            const active = opt.value === value;
-            return (
-              <button
-                key={String(opt.value)}
-                type="button"
-                onClick={() => {
-                  onChange(opt.value);
-                  setOpen(false);
-                }}
-                className="tactile flex w-full items-center justify-between gap-3 rounded-[10px] px-3 py-2 text-left text-[12.5px]"
-                style={{
-                  background: active ? 'var(--selected-fill)' : 'transparent',
-                  color: active ? 'var(--selected-ink)' : 'var(--ink-primary)',
-                  fontWeight: active ? 600 : 400,
-                }}
-                onMouseEnter={(e) => {
-                  if (!active) e.currentTarget.style.background = 'var(--surface)';
-                }}
-                onMouseLeave={(e) => {
-                  if (!active) e.currentTarget.style.background = 'transparent';
-                }}
-              >
-                <span className="truncate">{opt.label}</span>
-                {active && <Check size={13} className="shrink-0" />}
-              </button>
-            );
-          })}
+          {options.length === 0 ? (
+            <div className="px-3 py-2 text-[12px]" style={{ color: 'var(--ink-muted)' }}>
+              暂无选项
+            </div>
+          ) : (
+            options.map((opt) => {
+              const active = opt.value === value;
+              return (
+                <button
+                  key={String(opt.value)}
+                  type="button"
+                  onClick={() => {
+                    onChange(opt.value);
+                    setOpen(false);
+                  }}
+                  className="tactile flex w-full items-center justify-between gap-3 rounded-[10px] px-3 py-2 text-left text-[12.5px]"
+                  style={{
+                    background: active ? 'var(--selected-fill)' : 'transparent',
+                    color: active ? 'var(--selected-ink)' : 'var(--ink-primary)',
+                    fontWeight: active ? 600 : 400,
+                  }}
+                  onMouseEnter={(e) => {
+                    if (!active) e.currentTarget.style.background = 'var(--surface)';
+                  }}
+                  onMouseLeave={(e) => {
+                    if (!active) e.currentTarget.style.background = 'transparent';
+                  }}
+                >
+                  <span className="truncate">{opt.label}</span>
+                  {active && <Check size={13} className="shrink-0" />}
+                </button>
+              );
+            })
+          )}
         </div>
       )}
     </div>
