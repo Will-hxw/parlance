@@ -163,7 +163,7 @@ export default function App() {
           {showChatColumn ? (
             <>
               <div style={{ width: `${widths.col1}%` }} className="h-full min-w-0">
-                <ErrorBoundary name="时间线">
+                <ErrorBoundary name="时间线" resetKey={meetingKey}>
                   <TimelinePanel key={meetingKey} />
                 </ErrorBoundary>
               </div>
@@ -179,7 +179,7 @@ export default function App() {
               </div>
 
               <div style={{ width: `${widths.col2}%` }} className="h-full min-w-0">
-                <ErrorBoundary name="参谋">
+                <ErrorBoundary name="参谋" resetKey={meetingKey}>
                   <AdvisorPanel key={meetingKey} />
                 </ErrorBoundary>
               </div>
@@ -195,7 +195,7 @@ export default function App() {
               </div>
 
               <div style={{ width: `${col3Pct}%` }} className="h-full min-w-0">
-                <ErrorBoundary name="对话">
+                <ErrorBoundary name="对话" resetKey={meetingKey}>
                   <ChatColumn key={meetingKey} />
                 </ErrorBoundary>
               </div>
@@ -203,7 +203,7 @@ export default function App() {
           ) : (
             <>
               <div style={{ width: `${widths.twoLeft}%` }} className="h-full min-w-0">
-                <ErrorBoundary name="时间线">
+                <ErrorBoundary name="时间线" resetKey={meetingKey}>
                   <TimelinePanel key={meetingKey} />
                 </ErrorBoundary>
               </div>
@@ -219,7 +219,7 @@ export default function App() {
               </div>
 
               <div style={{ width: `${100 - widths.twoLeft}%` }} className="h-full min-w-0">
-                <ErrorBoundary name="参谋">
+                <ErrorBoundary name="参谋" resetKey={meetingKey}>
                   <AdvisorPanel key={meetingKey} />
                 </ErrorBoundary>
               </div>
@@ -231,7 +231,7 @@ export default function App() {
       <DebugDrawer />
 
       {showContextDrawer && (
-        <ErrorBoundary name="资料">
+        <ErrorBoundary name="资料" resetKey={meetingKey}>
           <ContextDrawer key={meetingKey} />
         </ErrorBoundary>
       )}

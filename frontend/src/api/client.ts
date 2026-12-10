@@ -286,6 +286,26 @@ export const api = {
         body: JSON.stringify(payload),
       }
     ),
+  importContextJson: (
+    id: string,
+    payload: {
+      title?: string;
+      topic?: string;
+      domain?: string;
+      goal?: string;
+      user_stance?: string;
+      background_summary?: string;
+      glossary?: { source_term: string; target_term: string; note: string; enabled?: boolean }[];
+    }
+  ) =>
+    request<{ meeting: Meeting; glossary: GlossaryTerm[]; added_glossary_count: number }>(
+      `/api/meetings/${id}/context/import-json`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    ),
 
   // Glossary
   addGlossary: (id: string, payload: { source_term: string; target_term: string; note: string }) =>
@@ -345,14 +365,35 @@ export const api = {
     }
     await readSSEStream(res, onEvent);
   },
-  async downloadArchiveZip(meetingId: string, filenameHint: string): Promise<void> {
+  async downloadArchiveZip(meetingId: string, filenameHint: string): Promise<{ reviewFallback: boolean }> {
     const safe = filenameHint.replace(/[\\/:*?"<>|]/g, '_').slice(0, 48) || 'meeting';
-    await downloadFileFromApi(
-      `/api/meetings/${meetingId}/export/archive`,
-      'POST',
-      `${safe}_会议档案.zip`,
-      '打包导出失败'
-    );
+    const res = await fetch(`/api/meetings/${meetingId}/export/archive`, { method: 'POST' });
+    if (!res.ok) {
+      const raw = await res.text().catch(() => '');
+      let msg = `打包导出失败 (HTTP ${res.status})`;
+      if (raw) {
+        try {
+          msg = JSON.parse(raw)?.detail || msg;
+        } catch {
+          msg = raw.slice(0, 200);
+        }
+      }
+      throw new Error(msg);
+    }
+    const reviewFallback = res.headers.get('X-Review-Fallback') === '1';
+    const blob = await res.blob();
+    const cd = res.headers.get('Content-Disposition') || '';
+    const m = cd.match(/filename\*=UTF-8''([^;]+)/i);
+    const name = m ? decodeURIComponent(m[1]) : `${safe}_会议档案.zip`;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+    return { reviewFallback };
   },
   async downloadMeetingAudio(meetingId: string, filenameHint: string): Promise<void> {
     const safe = filenameHint.replace(/[\\/:*?"<>|]/g, '_').slice(0, 48) || 'meeting';
@@ -413,17 +454,17 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
-  testLLM: (slot_name: string, override?: Record<string, unknown>) =>
+  testLLM: (slot_name: string, override?: Record<string, unknown>, proxy_url?: string) =>
     request<{ ok: boolean; latency_ms?: number; message: string }>('/api/settings/test-llm', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ slot_name, override }),
+      body: JSON.stringify({ slot_name, override, proxy_url }),
     }),
-  testSTT: (override?: Record<string, unknown>) =>
+  testSTT: (override?: Record<string, unknown>, proxy_url?: string) =>
     request<{ ok: boolean; latency_ms?: number; message: string }>('/api/settings/test-stt', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ override }),
+      body: JSON.stringify({ override, proxy_url }),
     }),
   getDebugLogs: (limit = 200) =>
     request<{ logs: DebugLogEntry[] }>(`/api/debug/logs?limit=${limit}`),
@@ -437,8 +478,20 @@ export class MeetingWebSocketClient {
   private backoffMs = 1000;
   private reconnectTimer: number | null = null;
   private pingTimer: number | null = null;
+  private pongWatchdog: number | null = null;
   private onMessage: (msg: Record<string, unknown>, sourceMeetingId: string) => void;
   private onStatus: (connected: boolean) => void;
+  private handleOnline = () => {
+    if (this.closed || !this.meetingId) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      this.backoffMs = 1000;
+      if (this.reconnectTimer !== null) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      this._open();
+    }
+  };
 
   constructor(
     onMessage: (msg: Record<string, unknown>, sourceMeetingId: string) => void,
@@ -453,6 +506,7 @@ export class MeetingWebSocketClient {
     this.meetingId = meetingId;
     this.closed = false;
     this.backoffMs = 1000;
+    window.addEventListener('online', this.handleOnline);
     this._open();
   }
 
@@ -460,6 +514,10 @@ export class MeetingWebSocketClient {
     if (this.pingTimer !== null) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
+    }
+    if (this.pongWatchdog !== null) {
+      clearTimeout(this.pongWatchdog);
+      this.pongWatchdog = null;
     }
   }
 
@@ -479,12 +537,27 @@ export class MeetingWebSocketClient {
       this.pingTimer = window.setInterval(() => {
         if (this.ws === ws && ws.readyState === WebSocket.OPEN) {
           ws.send('ping');
+          // Watchdog: close half-open zombie socket if no pong arrives within 10s
+          if (this.pongWatchdog !== null) clearTimeout(this.pongWatchdog);
+          this.pongWatchdog = window.setTimeout(() => {
+            if (this.ws === ws) {
+              try {
+                ws.close();
+              } catch {
+                // ignore
+              }
+            }
+          }, 10000);
         }
       }, 20000);
     };
 
     ws.onmessage = (ev) => {
       if (this.ws !== ws || this.closed) return;
+      if (this.pongWatchdog !== null) {
+        clearTimeout(this.pongWatchdog);
+        this.pongWatchdog = null;
+      }
       if (ev.data === 'pong') return;
       try {
         this.onMessage(JSON.parse(ev.data), boundMeetingId);
@@ -519,6 +592,7 @@ export class MeetingWebSocketClient {
 
   disconnect() {
     this.closed = true;
+    window.removeEventListener('online', this.handleOnline);
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -527,7 +601,6 @@ export class MeetingWebSocketClient {
     if (this.ws) {
       const oldWs = this.ws;
       this.ws = null;
-      // Detach handlers BEFORE closing so stale onclose never kills the next connection
       oldWs.onopen = null;
       oldWs.onmessage = null;
       oldWs.onclose = null;

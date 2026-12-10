@@ -175,51 +175,50 @@ export const ContextDrawer: React.FC = () => {
       }
     }
 
-    const patch: Record<string, string> = {};
-    if (nextTitle !== undefined && nextTitle.trim()) patch.title = nextTitle.trim();
-    if (nextTopic !== undefined) {
-      setTopic(nextTopic);
-      patch.topic = nextTopic;
-    }
-    if (nextDomain !== undefined) {
-      setDomain(nextDomain);
-      patch.domain = nextDomain;
-    }
-    if (nextGoal !== undefined) {
-      setGoal(nextGoal);
-      patch.goal = nextGoal;
-    }
-    if (nextStance !== undefined) {
-      setUserStance(nextStance);
-      patch.user_stance = nextStance;
-    }
-    if (nextBg !== undefined) {
-      setBgSummary(nextBg);
-      patch.background_summary = nextBg;
-    }
+    const payload: {
+      title?: string;
+      topic?: string;
+      domain?: string;
+      goal?: string;
+      user_stance?: string;
+      background_summary?: string;
+      glossary?: { source_term: string; target_term: string; note: string }[];
+    } = {};
+    if (nextTitle !== undefined && nextTitle.trim()) payload.title = nextTitle.trim();
+    if (nextTopic !== undefined) payload.topic = nextTopic;
+    if (nextDomain !== undefined) payload.domain = nextDomain;
+    if (nextGoal !== undefined) payload.goal = nextGoal;
+    if (nextStance !== undefined) payload.user_stance = nextStance;
+    if (nextBg !== undefined) payload.background_summary = nextBg;
+    if (parsedGlossary.length > 0) payload.glossary = parsedGlossary;
 
-    if (Object.keys(patch).length === 0 && parsedGlossary.length === 0) {
+    const metaCount = Object.keys(payload).filter((k) => k !== 'glossary').length;
+    if (metaCount === 0 && parsedGlossary.length === 0) {
       return false;
     }
 
+    const targetMeetingId = meeting.id;
     setImportingJson(true);
     try {
-      if (Object.keys(patch).length > 0) {
-        const res = await api.updateMeeting(meeting.id, patch);
+      // Atomic lossless JSON import endpoint (preserves commas, '=', '|' inside glossary terms & rolls back on error)
+      const res = await api.importContextJson(targetMeetingId, payload);
+      if (useMeetingStore.getState().activeMeetingId !== targetMeetingId) return true;
+      if (res.meeting) {
         setMeeting(res.meeting);
+        setTopic(res.meeting.topic || '');
+        setDomain(res.meeting.domain || '');
+        setGoal(res.meeting.goal || '');
+        setUserStance(res.meeting.user_stance || '');
+        setBgSummary(res.meeting.background_summary || '');
       }
-      if (parsedGlossary.length > 0) {
-        const lines = parsedGlossary
-          .map((g) => [g.source_term, g.target_term, g.note].filter(Boolean).join(' | '))
-          .join('\n');
-        const gRes = await api.batchAddGlossary(meeting.id, lines);
-        setGlossary(gRes.glossary);
+      if (res.glossary) {
+        setGlossary(res.glossary, targetMeetingId);
       }
       setShowPasteJson(false);
       setPasteJsonText('');
       pushToast(
         'info',
-        `已识别并导入 JSON（${Object.keys(patch).length} 项信息${parsedGlossary.length > 0 ? `，${parsedGlossary.length} 条术语` : ''}）`
+        `已识别并导入 JSON（${metaCount} 项信息${parsedGlossary.length > 0 ? `，${res.added_glossary_count} 条术语` : ''}）`
       );
       return true;
     } catch (err) {
@@ -238,6 +237,7 @@ export const ContextDrawer: React.FC = () => {
         if (clip.trim()) {
           const ok = await applyParsedJsonObject(clip);
           if (ok) return;
+          pushToast('warning', '剪贴板内容不是会议资料 JSON，可在下方手动粘贴');
         }
       } catch {
         // Fallback to manual paste area below
@@ -248,9 +248,10 @@ export const ContextDrawer: React.FC = () => {
 
   const handleSaveMeta = async () => {
     if (savingMeta) return;
+    const targetMeetingId = meeting.id;
     setSavingMeta(true);
     try {
-      const res = await api.updateMeeting(meeting.id, {
+      const res = await api.updateMeeting(targetMeetingId, {
         topic,
         domain,
         goal,
@@ -269,31 +270,43 @@ export const ContextDrawer: React.FC = () => {
   const handleUploadFiles = async (files: FileList | null) => {
     if (!files || files.length === 0 || uploading) return;
     const targetMeetingId = meeting.id;
+    const list = Array.from(files);
     setUploading(true);
     let okCount = 0;
+    const failedNames: string[] = [];
     try {
-      for (const f of Array.from(files)) {
-        const res = await api.uploadDoc(targetMeetingId, f);
-        okCount += 1;
-        const st = useMeetingStore.getState();
-        if (st.activeMeetingId === targetMeetingId) {
-          setDocs([...st.docs, res.doc]);
+      for (const f of list) {
+        try {
+          const res = await api.uploadDoc(targetMeetingId, f);
+          okCount += 1;
+          const st = useMeetingStore.getState();
+          if (st.activeMeetingId === targetMeetingId) {
+            setDocs([...st.docs, res.doc], targetMeetingId);
+          }
+        } catch (err) {
+          failedNames.push(`${f.name}（${(err as Error).message}）`);
         }
       }
-      if (okCount > 0) {
-        pushToast('info', `已导入 ${okCount} 份`);
+      if (okCount > 0 && failedNames.length === 0) {
+        pushToast('info', `已详细整理并导入 ${okCount} 份文档`);
+      } else if (okCount > 0 && failedNames.length > 0) {
+        pushToast('warning', `成功 ${okCount} 份，失败 ${failedNames.length} 份：${failedNames[0]}`);
+      } else if (failedNames.length > 0) {
+        pushToast('error', `导入失败：${failedNames[0]}`);
       }
-    } catch (err) {
-      pushToast('error', (err as Error).message);
     } finally {
       setUploading(false);
     }
   };
 
   const handleDeleteDoc = async (docId: string) => {
+    const targetMeetingId = meeting.id;
     try {
       await api.deleteDoc(docId);
-      setDocs(useMeetingStore.getState().docs.filter((d) => d.id !== docId));
+      setDocs(
+        useMeetingStore.getState().docs.filter((d) => d.id !== docId),
+        targetMeetingId
+      );
     } catch (err) {
       pushToast('error', (err as Error).message);
     }
@@ -301,9 +314,11 @@ export const ContextDrawer: React.FC = () => {
 
   const handleExtract = async () => {
     if (extracting) return;
+    const targetMeetingId = meeting.id;
     setExtracting(true);
     try {
-      const res = await api.extractContext(meeting.id);
+      const res = await api.extractContext(targetMeetingId);
+      if (useMeetingStore.getState().activeMeetingId !== targetMeetingId) return;
       setExtractedDraft({
         background_summary: res.background_summary,
         domain: res.domain,
@@ -318,15 +333,17 @@ export const ContextDrawer: React.FC = () => {
 
   const handleApplyExtracted = async () => {
     if (!extractedDraft || applyingExtracted) return;
+    const targetMeetingId = meeting.id;
     setApplyingExtracted(true);
     try {
-      const res = await api.applyExtractedContext(meeting.id, {
+      const res = await api.applyExtractedContext(targetMeetingId, {
         background_summary: extractedDraft.background_summary,
         domain: extractedDraft.domain,
         glossary: extractedDraft.glossary.filter((g) => g.checked),
       });
+      if (useMeetingStore.getState().activeMeetingId !== targetMeetingId) return;
       setMeeting(res.meeting);
-      setGlossary(res.glossary);
+      setGlossary(res.glossary, targetMeetingId);
       setBgSummary(res.meeting.background_summary);
       setDomain(res.meeting.domain);
       setExtractedDraft(null);
@@ -340,18 +357,23 @@ export const ContextDrawer: React.FC = () => {
 
   const handleAddTerm = async () => {
     if (!newSrc.trim() || addingTerm) return;
+    const targetMeetingId = meeting.id;
     setAddingTerm(true);
     try {
-      const res = await api.addGlossary(meeting.id, {
+      const res = await api.addGlossary(targetMeetingId, {
         source_term: newSrc.trim(),
         target_term: newTgt.trim(),
         note: newNote.trim(),
       });
-      const cur = useMeetingStore.getState().glossary;
-      const exists = cur.some((g) => g.id === res.term.id);
-      setGlossary(
-        exists ? cur.map((g) => (g.id === res.term.id ? res.term : g)) : [...cur, res.term]
-      );
+      const st = useMeetingStore.getState();
+      if (st.activeMeetingId === targetMeetingId) {
+        const cur = st.glossary;
+        const exists = cur.some((g) => g.id === res.term.id);
+        setGlossary(
+          exists ? cur.map((g) => (g.id === res.term.id ? res.term : g)) : [...cur, res.term],
+          targetMeetingId
+        );
+      }
       setNewSrc('');
       setNewTgt('');
       setNewNote('');
@@ -364,10 +386,11 @@ export const ContextDrawer: React.FC = () => {
 
   const handleBatchAdd = async () => {
     if (!batchLines.trim() || addingTerm) return;
+    const targetMeetingId = meeting.id;
     setAddingTerm(true);
     try {
-      const res = await api.batchAddGlossary(meeting.id, batchLines);
-      setGlossary(res.glossary);
+      const res = await api.batchAddGlossary(targetMeetingId, batchLines);
+      setGlossary(res.glossary, targetMeetingId);
       setBatchLines('');
       setBatchMode(false);
     } catch (err) {
@@ -378,9 +401,13 @@ export const ContextDrawer: React.FC = () => {
   };
 
   const handleDeleteTerm = async (id: string) => {
+    const targetMeetingId = meeting.id;
     try {
       await api.deleteGlossary(id);
-      setGlossary(useMeetingStore.getState().glossary.filter((g) => g.id !== id));
+      setGlossary(
+        useMeetingStore.getState().glossary.filter((g) => g.id !== id),
+        targetMeetingId
+      );
     } catch (err) {
       pushToast('error', (err as Error).message);
     }
@@ -622,12 +649,22 @@ export const ContextDrawer: React.FC = () => {
                             <span className="uppercase">{d.doc_type}</span>
                             <span>·</span>
                             <span>{Math.max(1, Math.round((d.file_size_bytes || 0) / 1024))} KB</span>
-                            <span
-                              className="rounded-[5px] px-1.5 py-[1px] text-[10px] font-medium"
-                              style={{ background: 'var(--correct-fill)', color: 'var(--correct-ink)' }}
-                            >
-                              已整理入背景
-                            </span>
+                            {d.parse_status === 'failed' ? (
+                              <span
+                                title={d.error_message || '解析失败'}
+                                className="rounded-[5px] px-1.5 py-[1px] text-[10px] font-medium"
+                                style={{ background: 'var(--wrong-fill)', color: 'var(--wrong-ink)' }}
+                              >
+                                解析失败
+                              </span>
+                            ) : (
+                              <span
+                                className="rounded-[5px] px-1.5 py-[1px] text-[10px] font-medium"
+                                style={{ background: 'var(--correct-fill)', color: 'var(--correct-ink)' }}
+                              >
+                                已整理入背景
+                              </span>
+                            )}
                           </div>
                         </div>
                       </div>

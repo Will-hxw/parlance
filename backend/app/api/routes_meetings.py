@@ -213,9 +213,12 @@ async def api_merge_speaker(speaker_id: str, req: MergeSpeakerReq):
     if not src:
         raise HTTPException(status_code=404, detail="待合并的说话人不存在")
     meeting_id = src["meeting_id"]
+    old_channel = src.get("channel") or "system"
+    old_raw_label = src.get("raw_label") or ""
     merged = c.repo.merge_speaker(speaker_id, req.target_speaker_id)
     if not merged:
         raise HTTPException(status_code=400, detail="目标说话人无效")
+    c.session_mgr.notify_speaker_merged(meeting_id, old_channel, old_raw_label, req.target_speaker_id)
     snap = c.repo.get_meeting_snapshot(meeting_id)
     if snap:
         await c.session_mgr.broadcast(meeting_id, {"type": "state_sync", "snapshot": snap})
@@ -241,7 +244,9 @@ async def api_retry_refine(utterance_id: str):
     utt = c.repo.get_utterance(utterance_id)
     if not utt:
         raise HTTPException(status_code=404, detail="发言记录不存在")
-    updated = await c.session_mgr.refiner.refine_now(utt["meeting_id"], utterance_id)
+    updated = await c.session_mgr.refiner.refine_now(
+        utt["meeting_id"], utterance_id, force_overwrite_verified=True
+    )
     return {"utterance": updated}
 
 
@@ -265,6 +270,8 @@ def api_get_utterance_audio(utterance_id: str):
     utt = c.repo.get_utterance(utterance_id)
     if not utt:
         raise HTTPException(status_code=404, detail="发言记录不存在")
+    # Flush live WAV header first so utterances from the last 5 seconds play cleanly without 404
+    c.session_mgr.flush_active_audio(utt["meeting_id"])
     wav_bytes = slice_meeting_audio_wav(
         c.repo,
         meeting_id=utt["meeting_id"],

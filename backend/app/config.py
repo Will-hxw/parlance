@@ -308,12 +308,20 @@ def mask_secret(value: str) -> str:
     if not value:
         return ""
     if len(value) <= 8:
-        return "*" * len(value)
+        return "****"
     return f"{value[:4]}****{value[-4:]}"
 
 
 def is_masked_placeholder(value: str) -> bool:
     return "****" in value
+
+
+def _same_url_host(url_a: str, url_b: str) -> bool:
+    from urllib.parse import urlparse
+
+    a = (urlparse((url_a or "").strip()).hostname or "").lower()
+    b = (urlparse((url_b or "").strip()).hostname or "").lower()
+    return a == b
 
 
 class SettingsManager:
@@ -328,8 +336,16 @@ class SettingsManager:
             try:
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
                 return AppSettings.model_validate(raw)
-            except Exception:
-                pass
+            except Exception as exc:
+                import logging, time
+
+                logger = logging.getLogger("meeting_ai.config")
+                try:
+                    backup = self.path.with_name(f"{self.path.name}.corrupt.{int(time.time())}")
+                    self.path.replace(backup)
+                    logger.error("Corrupted settings.json backed up to %s: %s", backup, exc)
+                except Exception:
+                    logger.error("Failed to parse settings.json: %s", exc)
         return AppSettings()
 
     @property
@@ -337,20 +353,39 @@ class SettingsManager:
         return self._settings
 
     def save(self, incoming: dict[str, Any]) -> AppSettings:
-        """Atomically merge and persist incoming settings while preserving masked secrets."""
+        """Atomically merge and persist incoming settings while preserving masked secrets safely."""
         with self._lock:
             current_dict = self._settings.model_dump()
             merged = self._deep_merge_preserve_secrets(current_dict, incoming)
+            # Guard against cross-host / cross-provider secret carryover when frontend holds masked placeholder
+            stt_in = incoming.get("stt")
+            if isinstance(stt_in, dict) and isinstance(merged.get("stt"), dict):
+                in_key = str(stt_in.get("api_key") or "")
+                old_stt = current_dict.get("stt") or {}
+                if is_masked_placeholder(in_key):
+                    if stt_in.get("provider") and stt_in.get("provider") != old_stt.get("provider"):
+                        merged["stt"]["api_key"] = ""
+                    elif stt_in.get("ws_url_override") is not None and not _same_url_host(
+                        str(stt_in.get("ws_url_override") or ""),
+                        str(old_stt.get("ws_url_override") or ""),
+                    ):
+                        merged["stt"]["api_key"] = ""
+
             # Support cloning real secret between LLM slots when UI only holds masked placeholders
             for slot_name in ("llm_refine", "llm_advisor", "llm_vision", "llm_audio"):
                 slot_in = incoming.get(slot_name)
                 if not isinstance(slot_in, dict):
                     continue
+                old_slot = current_dict.get(slot_name) or {}
+                in_key = str(slot_in.get("api_key") or "")
                 src_slot = slot_in.get("clone_key_from")
                 if src_slot in ("llm_refine", "llm_advisor", "llm_vision", "llm_audio"):
                     src_key = (merged.get(src_slot) or {}).get("api_key", "")
                     if src_key and isinstance(merged.get(slot_name), dict):
                         merged[slot_name]["api_key"] = src_key
+                elif is_masked_placeholder(in_key) and slot_in.get("base_url"):
+                    if not _same_url_host(str(slot_in["base_url"]), str(old_slot.get("base_url") or "")):
+                        merged[slot_name]["api_key"] = ""
                 if isinstance(merged.get(slot_name), dict):
                     merged[slot_name].pop("clone_key_from", None)
 

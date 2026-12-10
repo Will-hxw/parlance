@@ -25,7 +25,10 @@ async def lifespan(app: FastAPI):
     if recovered:
         log_bus.emit("WARNING", "system", f"检测到 {recovered} 场未正常结束的录音会话，已安全切换为暂停状态")
     c.session_mgr.refiner.start()
-    log_bus.emit("INFO", "system", "会议 AI 后端服务已启动，本地 SQLite WAL 与精译队列就绪")
+    resumed = await c.session_mgr.refiner.resume_pending_from_db()
+    if resumed:
+        log_bus.emit("INFO", "system", f"已自动续译 {resumed} 条上次中断遗留的待精译发言")
+    log_bus.emit("INFO", "system", "Parlance 后端服务已启动，本地 SQLite WAL 与精译队列就绪")
     yield
     await c.session_mgr.shutdown()
     c.db.close()

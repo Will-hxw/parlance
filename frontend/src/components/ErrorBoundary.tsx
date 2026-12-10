@@ -1,18 +1,27 @@
 import React from 'react';
 
+interface Props {
+  name: string;
+  resetKey?: string;
+  children: React.ReactNode;
+}
+
 interface State {
   hasError: boolean;
   message: string;
 }
 
-export class ErrorBoundary extends React.Component<
-  { name: string; children: React.ReactNode },
-  State
-> {
+export class ErrorBoundary extends React.Component<Props, State> {
   state: State = { hasError: false, message: '' };
 
   static getDerivedStateFromError(error: Error): State {
     return { hasError: true, message: error.message || '渲染异常' };
+  }
+
+  componentDidUpdate(prevProps: Props) {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ hasError: false, message: '' });
+    }
   }
 
   componentDidCatch(error: Error) {

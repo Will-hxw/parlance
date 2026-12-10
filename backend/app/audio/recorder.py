@@ -10,6 +10,7 @@ import wave
 from pathlib import Path
 from threading import Lock
 
+from app.audio.wav_utils import parse_wav_data_span
 from app.config import RECORDINGS_DIR
 from app.db.repository import MeetingRepository
 
@@ -121,8 +122,11 @@ class MeetingAudioRecorder:
                     self.repo.update_audio_segment_duration(old_seg_id, dur_ms)
 
             existing = self.repo.list_audio_segments(self.meeting_id, channel=channel)
-            seg_idx = len(existing)
+            seg_idx = max((int(s.get("segment_index") or 0) for s in existing), default=-1) + 1
             wav_path = self.meeting_dir / f"{channel}_seg{seg_idx:03d}.wav"
+            while wav_path.exists():
+                seg_idx += 1
+                wav_path = self.meeting_dir / f"{channel}_seg{seg_idx:03d}.wav"
             writer = CrashSafeWavWriter(wav_path)
             try:
                 seg = self.repo.create_audio_segment(
@@ -142,21 +146,29 @@ class MeetingAudioRecorder:
             return wav_path
 
     def write(self, channel: str, pcm16_bytes: bytes) -> int:
-        writer = self._writers.get(channel)
-        if not writer:
-            return 0
-        dur_ms = writer.write(pcm16_bytes)
-        return dur_ms
+        with self._lock:
+            writer = self._writers.get(channel)
+            if not writer:
+                return 0
+            try:
+                return writer.write(pcm16_bytes)
+            except OSError as exc:
+                logger.error("Disk write failed for %s (%s): %s", channel, self.meeting_id, exc)
+                return writer.duration_ms
 
-    def write_with_wav_start_ms(self, channel: str, pcm16_bytes: bytes) -> int:
+    def write_with_wav_start_ms(self, channel: str, pcm16_bytes: bytes) -> int | None:
         """Append PCM bytes and return the exact meeting timeline start_ms of this chunk in the WAV file."""
-        writer = self._writers.get(channel)
-        if not writer:
-            return 0
-        seg_start = self._segment_starts_ms.get(channel, 0)
-        chunk_start_rel_ms = writer.duration_ms
-        writer.write(pcm16_bytes)
-        return seg_start + chunk_start_rel_ms
+        with self._lock:
+            writer = self._writers.get(channel)
+            if not writer:
+                return None
+            seg_start = self._segment_starts_ms.get(channel, 0)
+            chunk_start_rel_ms = writer.duration_ms
+            try:
+                writer.write(pcm16_bytes)
+            except OSError as exc:
+                logger.error("Disk write failed for %s (%s): %s", channel, self.meeting_id, exc)
+            return seg_start + chunk_start_rel_ms
 
     def flush_all(self) -> None:
         with self._lock:
@@ -210,11 +222,10 @@ def slice_meeting_audio_wav(
         wav_path = Path(seg["file_path"])
         if not wav_path.exists():
             continue
-        file_size = wav_path.stat().st_size
-        if file_size <= 44:
+        data_offset, actual_data_bytes = parse_wav_data_span(wav_path)
+        if actual_data_bytes <= 0:
             continue
         seg_start = int(seg["timeline_start_ms"])
-        actual_data_bytes = file_size - 44
         actual_dur_ms = actual_data_bytes // BYTES_PER_MS
         seg_end = seg_start + actual_dur_ms
 
@@ -225,11 +236,15 @@ def slice_meeting_audio_wav(
 
         rel_start_ms = ov_start - seg_start
         rel_end_ms = ov_end - seg_start
-        byte_offset = 44 + (rel_start_ms * BYTES_PER_MS)
-        # Ensure 2-byte sample alignment
-        byte_offset -= (byte_offset - 44) % SAMPLE_WIDTH
+        byte_offset = data_offset + (rel_start_ms * BYTES_PER_MS)
+        # Ensure 2-byte sample alignment relative to data_offset
+        byte_offset -= (byte_offset - data_offset) % SAMPLE_WIDTH
         byte_len = (rel_end_ms - rel_start_ms) * BYTES_PER_MS
         byte_len -= byte_len % SAMPLE_WIDTH
+        max_avail = max(0, (data_offset + actual_data_bytes) - byte_offset)
+        byte_len = min(byte_len, max_avail - (max_avail % SAMPLE_WIDTH))
+        if byte_len <= 0:
+            continue
 
         with open(wav_path, "rb") as fp:
             fp.seek(byte_offset)

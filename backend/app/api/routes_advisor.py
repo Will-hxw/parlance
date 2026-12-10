@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
-from app.audio.exporter import export_meeting_audio
+from app.audio.exporter import export_meeting_audio_to_file
 from app.config import UPLOADS_DIR
 from app.deps import get_container
 
@@ -61,6 +61,7 @@ async def api_refresh_digest(meeting_id: str):
         raise HTTPException(status_code=404, detail="会议不存在")
     try:
         digest = await c.session_mgr.advisor.refresh_live_digest(meeting_id)
+        c.session_mgr.notify_digest_refreshed(meeting_id)
         return {"digest": digest}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"刷新会议脉络失败：{exc}")
@@ -155,16 +156,18 @@ async def api_export_meeting_audio(meeting_id: str):
     m = c.repo.get_meeting(meeting_id)
     if not m:
         raise HTTPException(status_code=404, detail="会议不存在")
-    res = await asyncio.to_thread(export_meeting_audio, c.repo, meeting_id, prefer_mp3=True)
+    c.session_mgr.flush_active_audio(meeting_id)
+    res = await asyncio.to_thread(export_meeting_audio_to_file, c.repo, meeting_id, prefer_mp3=True)
     if not res:
         raise HTTPException(status_code=404, detail="本场会议暂无可导出的本地录音")
-    audio_bytes, ext, media_type = res
+    audio_path, ext, media_type = res
     safe_title = _safe_export_title(m["title"])
     filename = quote(f"{safe_title}_完整录音.{ext}")
-    return Response(
-        content=audio_bytes,
+    return FileResponse(
+        path=audio_path,
         media_type=media_type,
         headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
+        background=BackgroundTask(lambda p=audio_path: p.unlink(missing_ok=True)),
     )
 
 
@@ -175,16 +178,20 @@ async def api_export_meeting_archive(meeting_id: str, regenerate_summary: bool =
     if not m:
         raise HTTPException(status_code=404, detail="会议不存在")
     try:
+        c.session_mgr.flush_active_audio(meeting_id)
         if regenerate_summary:
             await c.session_mgr.reviewer.generate_review(meeting_id)
-        zip_path, zip_name = await c.session_mgr.reviewer.export_archive_zip_file(
+        zip_path, zip_name, review_fallback = await c.session_mgr.reviewer.export_archive_zip_file(
             meeting_id, ensure_ai_summary=True
         )
         encoded = quote(zip_name)
+        headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{encoded}"}
+        if review_fallback:
+            headers["X-Review-Fallback"] = "1"
         return FileResponse(
             path=zip_path,
             media_type="application/zip",
-            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded}"},
+            headers=headers,
             background=BackgroundTask(lambda p=zip_path: p.unlink(missing_ok=True)),
         )
     except Exception as exc:

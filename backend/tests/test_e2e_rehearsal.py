@@ -82,12 +82,15 @@ def test_e2e_rehearsal_full_acceptance_flow(tmp_path: Path):
         assert r_relisten.status_code == 200
         assert r_relisten.json()["utterance"]["audio_verified"] is True
 
-        # Criterion 4: Advisor card with insight_zh + speakable_en
+        # Criterion 4: Advisor card with 2-part per-event structure (logic chain + 0..N bilingual questions)
         assert len(snap["advisor_cards"]) >= 1
         card = snap["advisor_cards"][0]
         assert card["insight_zh"]
-        assert len(card["questions"]) >= 1
-        assert card["questions"][0]["speakable_en"]
+        all_qs = list(card.get("questions") or [])
+        for sec in card.get("sections") or []:
+            all_qs.extend(sec.get("questions") or [])
+        assert len(all_qs) >= 1
+        assert all_qs[0]["speakable_en"]
 
         # Criterion 5: Always-on Copilot Chat recalls context & answers
         r_chat = client.post(

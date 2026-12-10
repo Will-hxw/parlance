@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ImagePlus, Loader2, PanelRightClose, X } from 'lucide-react';
+import { ImagePlus, Loader2, PanelRightClose, RotateCcw, Square, X } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { api } from '../api/client';
 import { useMeetingStore } from '../stores/meetingStore';
@@ -36,6 +36,7 @@ export const ChatColumn: React.FC = () => {
     setQuotedUtteranceId,
     appendChatMessage,
     toggleChatColumn,
+    jumpToTimeMs,
     pushToast,
   } = useMeetingStore(
     useShallow((s) => ({
@@ -48,6 +49,7 @@ export const ChatColumn: React.FC = () => {
       setQuotedUtteranceId: s.setQuotedUtteranceId,
       appendChatMessage: s.appendChatMessage,
       toggleChatColumn: s.toggleChatColumn,
+      jumpToTimeMs: s.jumpToTimeMs,
       pushToast: s.pushToast,
     }))
   );
@@ -57,6 +59,12 @@ export const ChatColumn: React.FC = () => {
   const [streamingReply, setStreamingReply] = useState('');
   const [streamingThinking, setStreamingThinking] = useState('');
   const [streamingStatus, setStreamingStatus] = useState('');
+  const [failedRetry, setFailedRetry] = useState<{
+    message: string;
+    prompt: string;
+    imagePath: string;
+    quotedId: string;
+  } | null>(null);
   const [pastedImage, setPastedImage] = useState<{
     image_path: string;
     thumb_url: string;
@@ -152,6 +160,7 @@ export const ChatColumn: React.FC = () => {
   };
 
   const handlePaste = async (e: React.ClipboardEvent) => {
+    if (uploadingImage || chatSending) return;
     const items = e.clipboardData?.items;
     if (!items) return;
     for (const item of Array.from(items)) {
@@ -166,9 +175,14 @@ export const ChatColumn: React.FC = () => {
     }
   };
 
-  const handleSendChat = async (overrideText?: string) => {
+  const handleSendChat = async (
+    overrideText?: string,
+    overrideOpts?: { imagePath?: string; quotedId?: string }
+  ) => {
     const text = (overrideText ?? chatInput).trim();
-    if ((!text && !pastedImage) || chatSending) return;
+    const imgPath = overrideOpts?.imagePath ?? (pastedImage?.image_path || '');
+    const qId = overrideOpts?.quotedId ?? (quotedUtteranceId || '');
+    if ((!text && !imgPath) || chatSending || uploadingImage) return;
 
     const targetMeetingId = meeting.id;
     chatAbortRef.current?.abort();
@@ -179,18 +193,20 @@ export const ChatColumn: React.FC = () => {
     setStreamingReply('');
     setStreamingThinking('');
     setStreamingStatus('');
+    setFailedRetry(null);
     isAtBottomRef.current = true;
 
     const prevInput = chatInput;
     const prevImg = pastedImage;
     const prevQuoted = quotedUtteranceId;
-    const imgPath = pastedImage?.image_path || '';
-    const qId = quotedUtteranceId || '';
     let userMsgAccepted = false;
+    let streamErrored = '';
 
-    setChatInput('');
-    setPastedImage(null);
-    setQuotedUtteranceId(null);
+    if (overrideText === undefined) {
+      setChatInput('');
+      setPastedImage(null);
+      setQuotedUtteranceId(null);
+    }
 
     try {
       let acc = '';
@@ -204,13 +220,12 @@ export const ChatColumn: React.FC = () => {
           if (evt.type === 'user_message' && evt.message) {
             userMsgAccepted = true;
             appendChatMessage(evt.message as never);
-          } else if (evt.type === 'status') {
-            setStreamingStatus(String(evt.text || ''));
+          } else if (evt.type === 'status' || evt.type === 'tool_call') {
+            setStreamingStatus(String(evt.text || evt.name || '正在调阅会议记录…'));
           } else if (evt.type === 'thinking') {
             thinkAcc += String(evt.text || '');
             setStreamingThinking(thinkAcc);
           } else if (evt.type === 'delta') {
-            setStreamingStatus('');
             acc += String(evt.text || '');
             setStreamingReply(acc);
           } else if (evt.type === 'done' && evt.message) {
@@ -219,19 +234,26 @@ export const ChatColumn: React.FC = () => {
             setStreamingStatus('');
             appendChatMessage(evt.message as never);
           } else if (evt.type === 'error') {
-            pushToast('error', String(evt.message || '回复失败'));
+            streamErrored = String(evt.message || '回复失败');
+            pushToast('error', streamErrored);
           }
         },
         ctrl.signal
       );
+      if (streamErrored) {
+        setFailedRetry({ message: streamErrored, prompt: text, imagePath: imgPath, quotedId: qId });
+      }
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
-        if (!userMsgAccepted && !overrideText) {
+        const msg = (err as Error).message;
+        if (!userMsgAccepted && overrideText === undefined) {
           setChatInput(prevInput);
           setPastedImage(prevImg);
           setQuotedUtteranceId(prevQuoted);
+        } else {
+          setFailedRetry({ message: msg, prompt: text, imagePath: imgPath, quotedId: qId });
         }
-        pushToast('error', (err as Error).message);
+        pushToast('error', msg);
       }
     } finally {
       if (chatAbortRef.current === ctrl) {
@@ -345,7 +367,11 @@ export const ChatColumn: React.FC = () => {
                         {msg.content}
                       </p>
                     ) : (
-                      <MarkdownBlock content={msg.content} className="break-words text-[13.5px]" />
+                      <MarkdownBlock
+                        content={msg.content}
+                        className="break-words text-[13.5px]"
+                        onJumpTimeMs={jumpToTimeMs}
+                      />
                     )}
                   </div>
                 </div>
@@ -355,21 +381,19 @@ export const ChatColumn: React.FC = () => {
             {chatSending && (
               <div className="flex flex-col items-start">
                 <div
-                  className="max-w-[92%] rounded-[16px] rounded-bl-[6px] px-3.5 py-2.5"
+                  className="max-w-[92%] space-y-2 rounded-[16px] rounded-bl-[6px] px-3.5 py-2.5"
                   style={{ background: 'var(--selected-fill)' }}
                 >
-                  {streamingReply ? (
-                    <MarkdownBlock content={streamingReply} className="break-words text-[13.5px]" />
-                  ) : (
+                  {(!streamingReply || streamingStatus) && (
                     <div className="space-y-1">
                       <div
-                        className="flex items-center gap-2 text-[12.5px] font-medium"
+                        className="flex items-center gap-2 text-[12px] font-medium"
                         style={{ color: 'var(--selected-ink)' }}
                       >
-                        <Loader2 size={13} className="animate-spin shrink-0" />
+                        <Loader2 size={12} className="animate-spin shrink-0" />
                         <span>{streamingStatus || '深度思考中…'}</span>
                       </div>
-                      {streamingThinking && (
+                      {!streamingReply && streamingThinking && (
                         <p
                           className="m-0 text-[11.5px] leading-relaxed opacity-75"
                           style={{ color: 'var(--selected-ink)' }}
@@ -381,6 +405,36 @@ export const ChatColumn: React.FC = () => {
                       )}
                     </div>
                   )}
+                  {streamingReply && (
+                    <MarkdownBlock
+                      content={streamingReply}
+                      className="break-words text-[13.5px]"
+                      onJumpTimeMs={jumpToTimeMs}
+                    />
+                  )}
+                </div>
+              </div>
+            )}
+
+            {!chatSending && failedRetry && (
+              <div className="flex flex-col items-start">
+                <div
+                  className="flex max-w-[92%] items-center gap-2.5 rounded-[14px] px-3.5 py-2 text-[12.5px]"
+                  style={{ background: 'var(--wrong-fill)', color: 'var(--wrong-ink)' }}
+                >
+                  <span className="min-w-0 break-words">{failedRetry.message}</span>
+                  <button
+                    onClick={() =>
+                      handleSendChat(failedRetry.prompt, {
+                        imagePath: failedRetry.imagePath,
+                        quotedId: failedRetry.quotedId,
+                      })
+                    }
+                    className="tactile inline-flex shrink-0 items-center gap-1 rounded-[8px] px-2 py-1 text-[11.5px] font-medium"
+                    style={{ background: 'var(--bg-canvas)', color: 'var(--ink-primary)' }}
+                  >
+                    <RotateCcw size={11} /> 重试
+                  </button>
                 </div>
               </div>
             )}
@@ -397,16 +451,22 @@ export const ChatColumn: React.FC = () => {
               key={c.label}
               disabled={chatSending}
               onClick={() => {
-                setChatInput(c.prompt);
+                const cur = chatInput.trim();
+                const isExistingPreset = QUICK_CAPSULES.some((p) => cur === p.prompt.trim());
+                const nextText =
+                  cur && !isExistingPreset && !cur.startsWith(c.prompt)
+                    ? `${c.prompt}\n${cur}`
+                    : c.prompt;
+                setChatInput(nextText);
                 requestAnimationFrame(() => {
                   const el = inputRef.current;
                   if (el) {
                     el.focus();
-                    el.setSelectionRange(c.prompt.length, c.prompt.length);
+                    el.setSelectionRange(nextText.length, nextText.length);
                   }
                 });
               }}
-              className="tactile btn-surface rounded-[9px] px-2.5 py-1 text-[12px] font-medium"
+              className="tactile btn-surface rounded-[8px] px-2 py-1 text-[11.5px] font-medium whitespace-nowrap"
               style={{ color: 'var(--ink-secondary)' }}
             >
               {c.label}
@@ -498,13 +558,25 @@ export const ChatColumn: React.FC = () => {
             className="max-h-28 min-h-[34px] flex-1 resize-none bg-transparent px-1 py-1.5 text-[13.5px] leading-snug outline-none"
             style={{ color: 'var(--ink-primary)' }}
           />
-          <button
-            disabled={chatSending || (!chatInput.trim() && !pastedImage)}
-            onClick={() => handleSendChat()}
-            className="tactile btn-cta h-8.5 shrink-0 rounded-[10px] px-3.5 text-[12.5px] font-medium"
-          >
-            {chatSending ? <Loader2 size={13} className="animate-spin" /> : '发送'}
-          </button>
+          {chatSending ? (
+            <button
+              type="button"
+              onClick={() => chatAbortRef.current?.abort()}
+              title="停止生成"
+              className="tactile inline-flex h-8.5 shrink-0 items-center gap-1 rounded-[10px] px-3 text-[12.5px] font-medium"
+              style={{ background: 'var(--wrong-fill)', color: 'var(--wrong-ink)' }}
+            >
+              <Square size={11} className="fill-current" /> 停止
+            </button>
+          ) : (
+            <button
+              disabled={uploadingImage || (!chatInput.trim() && !pastedImage)}
+              onClick={() => handleSendChat()}
+              className="tactile btn-cta h-8.5 shrink-0 rounded-[10px] px-3.5 text-[12.5px] font-medium"
+            >
+              发送
+            </button>
+          )}
         </div>
       </div>
     </section>

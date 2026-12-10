@@ -8,52 +8,93 @@ $DistBundle = Join-Path $ReleaseDir "Parlance"
 $ZipPath = Join-Path $ReleaseDir "Parlance-Windows-Portable.zip"
 $PythonExe = Join-Path $BackendDir ".venv\Scripts\python.exe"
 
-Write-Host "[1/5] Building production frontend..."
+function Invoke-Checked {
+    param(
+        [Parameter(Mandatory = $true)][string]$Label,
+        [Parameter(Mandatory = $true)][scriptblock]$Action
+    )
+    $global:LASTEXITCODE = 0
+    & $Action
+    if ($LASTEXITCODE -ne 0) {
+        throw "$Label failed with exit code $LASTEXITCODE"
+    }
+}
+
+if (-not (Test-Path $PythonExe)) {
+    throw "Backend virtualenv python not found: $PythonExe"
+}
+
+Write-Host "[1/5] Building production frontend (clean dist + strict exit check)..."
+$FrontendDist = Join-Path $FrontendDir "dist"
+if (Test-Path $FrontendDist) { Remove-Item -Recurse -Force $FrontendDist }
 Push-Location $FrontendDir
-pnpm build
-Pop-Location
+try {
+    Invoke-Checked "Frontend build (pnpm build)" { pnpm build }
+} finally {
+    Pop-Location
+}
+if (-not (Test-Path (Join-Path $FrontendDist "index.html"))) {
+    throw "Frontend build did not produce dist\index.html"
+}
 
 Write-Host "[2/5] Generating native Windows app icon..."
 New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
 $IconPath = Join-Path $BuildDir "parlance.ico"
-& $PythonExe -c "from PIL import Image, ImageDraw; img = Image.new('RGBA', (256, 256), (0,0,0,0)); d = ImageDraw.Draw(img); d.rounded_rectangle([8,8,248,248], radius=64, fill=(17,19,24,255)); d.rounded_rectangle([66,104,86,152], radius=10, fill=(255,255,255,255)); d.rounded_rectangle([102,72,122,184], radius=10, fill=(255,255,255,255)); d.rounded_rectangle([138,88,158,168], radius=10, fill=(255,255,255,255)); d.rounded_rectangle([174,112,194,144], radius=10, fill=(255,255,255,255)); img.save(r'$IconPath', format='ICO', sizes=[(16,16),(32,32),(48,48),(64,64),(128,128),(256,256)])"
+Invoke-Checked "Generate app icon" {
+    & $PythonExe -c "from PIL import Image, ImageDraw; img = Image.new('RGBA', (256, 256), (0,0,0,0)); d = ImageDraw.Draw(img); d.rounded_rectangle([8,8,248,248], radius=64, fill=(17,19,24,255)); d.rounded_rectangle([66,104,86,152], radius=10, fill=(255,255,255,255)); d.rounded_rectangle([102,72,122,184], radius=10, fill=(255,255,255,255)); d.rounded_rectangle([138,88,158,168], radius=10, fill=(255,255,255,255)); d.rounded_rectangle([174,112,194,144], radius=10, fill=(255,255,255,255)); img.save(r'$IconPath', format='ICO', sizes=[(16,16),(32,32),(48,48),(64,64),(128,128),(256,256)])"
+}
 
 Write-Host "[3/5] Running PyInstaller to bundle zero-dependency Parlance.exe..."
 if (Test-Path $ReleaseDir) { Remove-Item -Recurse -Force $ReleaseDir }
 New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
 
 Push-Location $BackendDir
-$PyInstallerExe = Join-Path $BackendDir ".venv\Scripts\pyinstaller.exe"
-if (-not (Test-Path $PyInstallerExe)) {
-    uv pip install pyinstaller
+try {
+    $PyInstallerExe = Join-Path $BackendDir ".venv\Scripts\pyinstaller.exe"
+    if (-not (Test-Path $PyInstallerExe)) {
+        Invoke-Checked "Install PyInstaller into venv" { uv pip install --python $PythonExe pyinstaller }
+    }
+
+    Invoke-Checked "PyInstaller bundle" {
+        & $PyInstallerExe `
+            --noconfirm `
+            --clean `
+            --onedir `
+            --noconsole `
+            --name "Parlance" `
+            --icon "$IconPath" `
+            --distpath "$ReleaseDir" `
+            --workpath "$BuildDir\pyinstaller" `
+            --specpath "$BuildDir" `
+            --paths "$BackendDir" `
+            --add-data "$FrontendDist;frontend\dist" `
+            --collect-all "pyaudiowpatch" `
+            --collect-data "docx" `
+            --collect-data "certifi" `
+            --hidden-import "socksio" `
+            --hidden-import "multipart" `
+            --hidden-import "uvicorn.logging" `
+            --hidden-import "uvicorn.loops" `
+            --hidden-import "uvicorn.loops.auto" `
+            --hidden-import "uvicorn.protocols" `
+            --hidden-import "uvicorn.protocols.http" `
+            --hidden-import "uvicorn.protocols.http.auto" `
+            --hidden-import "uvicorn.protocols.http.h11_impl" `
+            --hidden-import "uvicorn.protocols.websockets" `
+            --hidden-import "uvicorn.protocols.websockets.auto" `
+            --hidden-import "uvicorn.protocols.websockets.websockets_impl" `
+            --hidden-import "uvicorn.lifespan" `
+            --hidden-import "uvicorn.lifespan.on" `
+            --hidden-import "app.main" `
+            desktop_entry.py
+    }
+} finally {
+    Pop-Location
 }
 
-& $PyInstallerExe `
-    --noconfirm `
-    --clean `
-    --onedir `
-    --noconsole `
-    --name "Parlance" `
-    --icon "$IconPath" `
-    --distpath "$ReleaseDir" `
-    --workpath "$BuildDir\pyinstaller" `
-    --specpath "$BuildDir" `
-    --paths "$BackendDir" `
-    --add-data "$FrontendDir\dist;frontend\dist" `
-    --collect-all "pyaudiowpatch" `
-    --hidden-import "uvicorn.logging" `
-    --hidden-import "uvicorn.loops" `
-    --hidden-import "uvicorn.loops.auto" `
-    --hidden-import "uvicorn.protocols" `
-    --hidden-import "uvicorn.protocols.http" `
-    --hidden-import "uvicorn.protocols.http.auto" `
-    --hidden-import "uvicorn.protocols.websockets" `
-    --hidden-import "uvicorn.protocols.websockets.auto" `
-    --hidden-import "uvicorn.lifespan" `
-    --hidden-import "uvicorn.lifespan.on" `
-    --hidden-import "app.main" `
-    desktop_entry.py
-Pop-Location
+if (-not (Test-Path (Join-Path $DistBundle "Parlance.exe"))) {
+    throw "PyInstaller finished without producing Parlance.exe"
+}
 
 Write-Host "[4/5] Writing clean Usage Guide (minimal bundle: Parlance.exe + _internal + 使用说明.txt)..."
 
@@ -76,8 +117,8 @@ Parlance · 实时双语会议翻译与 AI 会议参谋（Windows 便携版）
 
 2. 大模型（四个功能槽位，均支持 OpenAI / Gemini / Claude 兼容协议及任意官方/中转 Base URL）
    - 槽位 1 · 纠偏意译（左列时间线）：推荐 DeepSeek deepseek-flash（非思考极速约 1 秒顺句纠偏 + Soniox 原生实时译文秒上屏）；
-   - 槽位 2 · 参谋复盘（中列主动把关参谋、降噪主题脉络 Memory、7 节终极复盘 Report）：推荐 DeepSeek deepseek-flash（最高强度 max 深度思考）；
-   - 槽位 3 · 对话与看图（右列全知对话与 Ctrl+V 贴图）：推荐 DeepSeek deepseek-flash（原生读图 + max 思考 + 全量吃满 KV Cache + 超长会渐进式披露）；
+   - 槽位 2 · 参谋复盘（中列主动把关参谋、降噪主题脉络 Memory、7 节终极复盘 Report）：推荐 DeepSeek deepseek-flash（最高强度 max 深度思考 + 大 max_tokens）；
+   - 槽位 3 · 对话与看图（右列全知对话与 Ctrl+V 贴图）：推荐 DeepSeek deepseek-flash（原生读图 + max 思考 + 全量吃满 KV Cache + 超长会/长文档渐进式披露工具）；
      （槽位 1/2/3 共用同一个 DeepSeek Key 时，填完槽位 1 点右上角「复用槽位 1 Key 到槽位 2/3」即可一键填好）
    - 槽位 4 · 原声重听（单句 WAV 听音复核）：推荐阿里云百炼 qwen3.5-omni-plus 或 Google Gemini Flash（选填，不填也可正常使用核心功能）。
 
@@ -85,16 +126,16 @@ Parlance · 实时双语会议翻译与 AI 会议参谋（Windows 便携版）
 1. 选音频源（顶栏中间按钮）
    - 线上会议戴耳机：选「双路」，关闭「外放防回声」；
    - 线上会议电脑外放：选「双路」，开启「外放防回声」；
-   - 线下会议室多人围坐：选「线下麦」，单麦自动按声纹区分多位现场说话人（即使忘切留在「双路」，检测到多声纹也会自动拆分）。
+   - 线下会议室多人围坐：选「线下麦」，单麦自动按声纹区分多位现场说话人。
    * 蓝牙耳机提示：建议系统声音选蓝牙立体声、麦克风选电脑内置麦或外接 USB 麦，避免触发低音质免提模式。
 2. 会前注入资料（顶栏「资料」）
-   - 支持右上角一键「复制 JSON」与「粘贴 JSON」快速复用会议背景信息与术语表；
+   - 支持右上角一键「复制 JSON」与「粘贴 JSON」快速无损复用会议背景信息与术语表；
    - 上传纯文背景文档（PDF / DOCX / MD / TXT）后，后台 AI 自动完成详细整理转写并注入 L1 底层记忆（界面保持清爽不刷明文）；也可点「AI 提炼」一键抽出专业术语表。
 3. 会中高频操作
    - 点击时间线上的说话人标签（如 Speaker 1）：可改名、设角色，若出现重复编号可一键「整场合并」；
-   - 中列「参谋」（纯主动把关）：听糊涂、准备提问或想把关时点「理清 & 把关」，基于全场上下文按事情分块理顺逻辑、点破潜台词/前后矛盾并给出地道 easy 中英追问（最新一张淡金黄高亮）；
+   - 中列「参谋」（纯主动把关）：听糊涂、准备提问或想把关时点「理清 & 把关」，基于全场实录、详细文档、脉络与过往参谋，按事件拆成极简两块：逻辑链条剖析（潜台词与风险内置）+ 0~N 个地道 easy 中英文追问（最新一张淡金黄高亮）；
    - 中列「脉络」（会议核心 Memory）：每 5 分钟自动过滤闲聊垃圾时间并按议题聚类更新（绕回旧议题自动归并，点击任意时间胶囊直跳左栏原文）；
-   - 右列「对话」：全知助手随时回答全场早期细节（附时间戳）或 Ctrl+V 贴图解读；
+   - 右列「对话」：全知助手随时回答全场早期细节（回复里的 [MM:SS] 均可直接点击跳左栏原文）或 Ctrl+V 贴图解读；
    - 中列「复盘」页：会后点「生成报告」流式产出终极专业 Report，点「打包 ZIP」一键导出：
      01_完整会议总结报告.md（即本份终极复盘报告）+ 02_完整双语实录.md + 03_会议信息与术语表.md + 04_完整会议录音.mp3 + 05_背景文档与截图 + 06_原始数据备份.json。
      （注：导出 MP3 需要系统装有 ffmpeg；若电脑未安装 ffmpeg，程序会自动无损导出 WAV 格式录音，不影响使用。）

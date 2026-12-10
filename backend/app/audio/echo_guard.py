@@ -60,6 +60,12 @@ class EnergyVADGate:
         self._active_countdown = 0
         self._was_active = False
 
+    def reset(self) -> None:
+        """Clear pre-roll & active state on pause/resume so stale pre-pause audio never leaks."""
+        self._pre_roll.clear()
+        self._active_countdown = 0
+        self._was_active = False
+
     def feed(
         self, pcm_f32: np.ndarray, pcm16_bytes: bytes, wav_start_ms: int = 0
     ) -> tuple[list[tuple[int, bytes]], bool]:
@@ -135,20 +141,27 @@ class EchoDuckingGuard:
         return mic_f32, False, echo_risk
 
     def _max_correlation(self, mic_f32: np.ndarray) -> float:
+        """FFT-based max normalized cross-correlation across arbitrary lag within recent reference frames."""
         m_norm = float(np.linalg.norm(mic_f32))
-        if m_norm < 1e-6:
+        if m_norm < 1e-6 or not self._sys_wave_hist:
             return 0.0
-        best = 0.0
-        for ref in self._sys_wave_hist:
-            n = min(mic_f32.size, ref.size)
-            if n < 64:
-                continue
-            r_seg = ref[:n]
-            m_seg = mic_f32[:n]
-            denom = float(np.linalg.norm(m_seg) * np.linalg.norm(r_seg))
-            if denom < 1e-6:
-                continue
-            c = abs(float(np.dot(m_seg, r_seg)) / denom)
-            if c > best:
-                best = c
-        return best
+        ref_concat = np.concatenate(list(self._sys_wave_hist))
+        n = mic_f32.size
+        if ref_concat.size < n or n < 64:
+            return 0.0
+        # FFT linear cross-correlation finds true peak regardless of 5-120ms speaker-to-mic acoustic delay
+        fft_len = 1 << int(math.ceil(math.log2(ref_concat.size + n)))
+        m_zero = mic_f32 - float(np.mean(mic_f32))
+        r_zero = ref_concat - float(np.mean(ref_concat))
+        m_std = float(np.linalg.norm(m_zero))
+        if m_std < 1e-6:
+            return 0.0
+        cc = np.fft.irfft(np.fft.rfft(r_zero, fft_len) * np.conj(np.fft.rfft(m_zero, fft_len)), fft_len)
+        valid_len = ref_concat.size - n + 1
+        if valid_len <= 0:
+            return 0.0
+        # Local reference energy per lag via cumulative sum of squares
+        sq = np.concatenate(([0.0], np.cumsum(r_zero.astype(np.float64) ** 2)))
+        win_e = np.sqrt(np.maximum(1e-12, sq[n : n + valid_len] - sq[:valid_len]))
+        norm_cc = np.abs(cc[:valid_len]) / (win_e * m_std + 1e-6)
+        return float(min(1.0, float(np.max(norm_cc))))

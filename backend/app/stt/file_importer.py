@@ -31,6 +31,10 @@ def convert_audio_to_16k_wav(src_path: Path, meeting_id: str) -> Path:
         "-y",
         "-i",
         str(src_path),
+        "-map_metadata",
+        "-1",
+        "-fflags",
+        "+bitexact",
         "-ac",
         "1",
         "-ar",
@@ -40,7 +44,15 @@ def convert_audio_to_16k_wav(src_path: Path, meeting_id: str) -> Path:
         str(dst_path),
     ]
     extra = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, **extra)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+        **extra,
+    )
     if proc.returncode != 0 or not dst_path.exists():
         raise RuntimeError(f"FFmpeg 音频转码失败：{proc.stderr[-300:]}")
     return dst_path

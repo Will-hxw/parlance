@@ -28,36 +28,61 @@ def _new_id() -> str:
     return uuid.uuid4().hex
 
 
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+_ASCII_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-\.]*")
+_ZH_SPLIT_RE = re.compile(
+    r"(?:是什么|为什么|怎么样|有没有|能不能|是不是|以及|或者|关于|针对|如何|怎么|哪些|什么|一下|这个|那个|我们|他们|你们|刚才|刚才说|提到|说的|时候|的话|因为|所以|但是|而且|如果|就是|还是|已经|目前|现在|里面|其中|一个|问题|情况|内容|部分|方面|的|了|吗|呢|吧|啊|呀|在|和|与|把|被|给|对|从|向|到|就|都|也|很|最|更|再|又|才|却)"
+)
+
+
 def _extract_search_tokens(query: str) -> list[str]:
-    """Extract meaningful Chinese/English search tokens from freeform query."""
+    """Extract meaningful English words and Chinese sub-phrases/n-grams from freeform query."""
     if not query:
         return []
-    # Remove punctuation, split by whitespace and CJK/ASCII boundaries
-    cleaned = re.sub(r"[^\w\u4e00-\u9fff]+", " ", query).strip()
-    if not cleaned:
-        return []
-    raw_parts = cleaned.split()
-    tokens: list[str] = []
     stop_words = {
         "the", "and", "for", "that", "this", "with", "from", "have", "what",
-        "about", "does", "just", "said", "刚才", "那个", "这个", "我们", "他们",
-        "一下", "什么", "怎么", "是不是", "帮我", "请问", "可以",
+        "about", "does", "just", "said", "are", "was", "were", "how", "why",
+        "刚才", "那个", "这个", "我们", "他们", "一下", "什么", "怎么",
+        "是不是", "帮我", "请问", "可以", "有没有", "哪里", "哪些", "具体",
     }
-    for part in raw_parts:
-        low = part.lower()
-        if low in stop_words:
-            continue
-        if len(part) >= 2:
-            tokens.append(part)
-    # Deduplicate preserving order, prioritize longer specific tokens
+    candidates: list[tuple[int, str]] = []
+
+    # 1. Extract ASCII/technical terms (e.g. "LoRA", "INT4", "128K", "KV", "batch")
+    for m in _ASCII_TOKEN_RE.finditer(query):
+        tok = m.group(0).strip(".-_")
+        if len(tok) >= 2 and tok.lower() not in stop_words:
+            candidates.append((30 + min(len(tok), 12), tok))
+
+    # 2. Extract CJK phrases: split by common function/question words + sliding 2-4 char stems
+    for m in _CJK_RUN_RE.finditer(query):
+        run = m.group(0)
+        sub_segs = [s.strip() for s in _ZH_SPLIT_RE.split(run) if len(s.strip()) >= 2]
+        if not sub_segs and len(run) >= 2:
+            sub_segs = [run]
+        for seg in sub_segs:
+            if seg in stop_words:
+                continue
+            if len(seg) <= 5:
+                candidates.append((25 + len(seg), seg))
+            else:
+                # For long unsegmented Chinese compounds, add 3-gram and 2-gram windows so FTS5/LIKE hit reliably
+                candidates.append((22, seg[:6]))
+                for n in (3, 2):
+                    for i in range(0, len(seg) - n + 1, 1 if n == 3 else 2):
+                        sub = seg[i : i + n]
+                        if sub not in stop_words:
+                            candidates.append((15 + n, sub))
+
     seen: set[str] = set()
     uniq: list[str] = []
-    for t in sorted(tokens, key=len, reverse=True):
-        k = t.lower()
+    for _score, tok in sorted(candidates, key=lambda x: (-x[0], -len(x[1]))):
+        k = tok.lower()
         if k not in seen:
             seen.add(k)
-            uniq.append(t)
-    return uniq[:8]
+            uniq.append(tok)
+        if len(uniq) >= 12:
+            break
+    return uniq
 
 
 class MeetingRepository:
@@ -157,16 +182,51 @@ class MeetingRepository:
             conn.execute("DELETE FROM meetings WHERE id = ?", (meeting_id,))
 
     def recover_orphaned_recordings(self) -> int:
-        """Reset stale 'recording' meetings to 'paused' on backend startup so UI never freezes."""
-        rows = self.db.query_all("SELECT id FROM meetings WHERE status = 'recording'")
-        if not rows:
-            return 0
+        """Reset stale 'recording' meetings and stuck utterance states on backend startup."""
         now = _utc_now()
-        self.db.execute(
-            "UPDATE meetings SET status = 'paused', updated_at = ? WHERE status = 'recording'",
-            (now,),
-        )
+        rows = self.db.query_all("SELECT id FROM meetings WHERE status = 'recording'")
+        with self.db.transaction() as conn:
+            if rows:
+                conn.execute(
+                    "UPDATE meetings SET status = 'paused', updated_at = ? WHERE status = 'recording'",
+                    (now,),
+                )
+            # Recover utterances stuck in 'relistening' when backend exited unexpectedly
+            conn.execute(
+                """
+                UPDATE utterances
+                SET status = CASE WHEN TRIM(COALESCE(semantic_translation, '')) != '' THEN 'refined' ELSE 'failed' END,
+                    error_message = CASE WHEN TRIM(COALESCE(semantic_translation, '')) != '' THEN '' ELSE '上次原声重听因服务重启中断，可重新点击重听' END,
+                    updated_at = ?
+                WHERE status = 'relistening'
+                """,
+                (now,),
+            )
+            # Reset in-flight 'refining' back to 'queued' so RefinementQueue resumes them on startup
+            conn.execute(
+                """
+                UPDATE utterances
+                SET status = 'queued', updated_at = ?
+                WHERE status = 'refining'
+                """,
+                (now,),
+            )
         return len(rows)
+
+    def list_queued_utterances(self, limit: int = 200) -> list[dict[str, Any]]:
+        """List utterances waiting for refinement (newest meetings first, chronological within meeting)."""
+        rows = self.db.query_all(
+            """
+            SELECT u.*
+            FROM utterances u
+            JOIN meetings m ON m.id = u.meeting_id
+            WHERE u.status = 'queued'
+            ORDER BY m.updated_at DESC, u.seq_no ASC
+            LIMIT ?
+            """,
+            (max(1, int(limit)),),
+        )
+        return [self._hydrate_utterance(r) for r in rows]  # type: ignore[misc]
 
     def get_meeting_snapshot(self, meeting_id: str) -> dict[str, Any] | None:
         meeting = self.get_meeting(meeting_id)
@@ -394,6 +454,22 @@ class MeetingRepository:
         )
         return [self._hydrate_utterance(r) for r in rows]  # type: ignore[misc]
 
+    def list_utterances_before_seq(
+        self, meeting_id: str, before_seq_no: int, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """Strict causal history: only utterances with seq_no < before_seq_no."""
+        rows = self.db.query_all(
+            """
+            SELECT * FROM (
+                SELECT * FROM utterances
+                WHERE meeting_id = ? AND seq_no < ?
+                ORDER BY seq_no DESC LIMIT ?
+            ) ORDER BY seq_no ASC
+            """,
+            (meeting_id, int(before_seq_no), max(1, int(limit))),
+        )
+        return [self._hydrate_utterance(r) for r in rows]  # type: ignore[misc]
+
     def list_neighbor_utterances(
         self, meeting_id: str, seq_no: int, window: int = 3
     ) -> list[dict[str, Any]]:
@@ -550,6 +626,9 @@ class MeetingRepository:
             (duration_ms, segment_id),
         )
 
+    def delete_audio_segment(self, segment_id: str) -> None:
+        self.db.execute("DELETE FROM audio_segments WHERE id = ?", (segment_id,))
+
     def list_audio_segments(self, meeting_id: str, channel: str | None = None) -> list[dict[str, Any]]:
         if channel:
             return self.db.query_all(
@@ -656,6 +735,37 @@ class MeetingRepository:
                 )
         return len(chunks)
 
+    def list_doc_chunks(
+        self,
+        meeting_id: str,
+        doc_id: str | None = None,
+        start_index: int = 0,
+        limit: int = 4,
+    ) -> list[dict[str, Any]]:
+        if doc_id:
+            return self.db.query_all(
+                """
+                SELECT c.*, d.filename
+                FROM context_chunks c
+                JOIN context_docs d ON d.id = c.doc_id
+                WHERE c.meeting_id = ? AND c.doc_id = ? AND c.chunk_index >= ?
+                ORDER BY c.chunk_index ASC
+                LIMIT ?
+                """,
+                (meeting_id, doc_id, max(0, int(start_index)), max(1, int(limit))),
+            )
+        return self.db.query_all(
+            """
+            SELECT c.*, d.filename
+            FROM context_chunks c
+            JOIN context_docs d ON d.id = c.doc_id
+            WHERE c.meeting_id = ? AND c.chunk_index >= ?
+            ORDER BY d.created_at ASC, c.chunk_index ASC
+            LIMIT ?
+            """,
+            (meeting_id, max(0, int(start_index)), max(1, int(limit))),
+        )
+
     def search_chunks_fts(
         self, meeting_id: str, query: str, limit: int = 4
     ) -> list[dict[str, Any]]:
@@ -715,11 +825,9 @@ class MeetingRepository:
 
     # ───────────────────────── Glossary ─────────────────────────
 
-    def get_doc(self, doc_id: str) -> dict[str, Any] | None:
-        return self.db.query_one("SELECT * FROM context_docs WHERE id = ?", (doc_id,))
-
     def get_max_audio_end_ms(self, meeting_id: str) -> int:
         from pathlib import Path
+        from app.audio.wav_utils import parse_wav_data_span
 
         max_end = 0
         for seg in self.list_audio_segments(meeting_id):
@@ -727,9 +835,9 @@ class MeetingRepository:
             dur_ms = int(seg.get("duration_ms") or 0)
             fp = Path(seg.get("file_path") or "")
             if fp.is_file():
-                fsize = fp.stat().st_size
-                if fsize > 44:
-                    dur_ms = max(dur_ms, (fsize - 44) // 32)
+                _off, data_bytes = parse_wav_data_span(fp)
+                if data_bytes > 0:
+                    dur_ms = max(dur_ms, data_bytes // 32)
             end_ms = start_ms + dur_ms
             if end_ms > max_end:
                 max_end = end_ms
@@ -977,7 +1085,14 @@ class MeetingRepository:
                 covered_end_ms = int(st["max_e"])
         row["covered_end_ms"] = covered_end_ms
         kps = row.get("key_points") or []
-        is_memory_tree = any(isinstance(kp, dict) and "nodes" in kp for kp in kps)
+        is_memory_tree = (
+            any(isinstance(kp, dict) and "nodes" in kp for kp in kps)
+            or (
+                len(kps) == 0
+                and len(row.get("open_questions") or []) == 0
+                and len(row.get("action_items") or []) == 0
+            )
+        )
         row["is_memory_tree"] = is_memory_tree
         row["anchors"] = list(row.get("consensus") or []) if is_memory_tree else []
         return row
@@ -1060,3 +1175,6 @@ class MeetingRepository:
             "SELECT * FROM chat_messages WHERE meeting_id = ? ORDER BY created_at ASC",
             (meeting_id,),
         )
+
+    def delete_chat_message(self, message_id: str) -> None:
+        self.db.execute("DELETE FROM chat_messages WHERE id = ?", (message_id,))

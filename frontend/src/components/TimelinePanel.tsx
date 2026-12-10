@@ -55,9 +55,12 @@ export const TimelinePanel: React.FC = () => {
     drafts,
     settings,
     highlightedUtteranceId,
+    highlightNonce,
     upsertSpeaker,
     upsertUtterance,
     applySnapshot,
+    prependAdvisorCard,
+    setAdvisorBusy,
     setQuotedUtteranceId,
     setAdvisorTab,
     pushToast,
@@ -69,9 +72,12 @@ export const TimelinePanel: React.FC = () => {
       drafts: s.drafts,
       settings: s.settings,
       highlightedUtteranceId: s.highlightedUtteranceId,
+      highlightNonce: s.highlightNonce,
       upsertSpeaker: s.upsertSpeaker,
       upsertUtterance: s.upsertUtterance,
       applySnapshot: s.applySnapshot,
+      prependAdvisorCard: s.prependAdvisorCard,
+      setAdvisorBusy: s.setAdvisorBusy,
       setQuotedUtteranceId: s.setQuotedUtteranceId,
       setAdvisorTab: s.setAdvisorTab,
       pushToast: s.pushToast,
@@ -98,6 +104,7 @@ export const TimelinePanel: React.FC = () => {
   const [inspectUttId, setInspectUttId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [playingAudioId, setPlayingAudioId] = useState<string | null>(null);
+  const [playbackRate, setPlaybackRate] = useState<1 | 1.25 | 1.5>(1);
   const [importBusy, setImportBusy] = useState(false);
   const [pendingOps, setPendingOps] = useState<Record<string, boolean>>({});
   const [justRefinedIds, setJustRefinedIds] = useState<Record<string, boolean>>({});
@@ -110,7 +117,7 @@ export const TimelinePanel: React.FC = () => {
   const prevCountRef = useRef(0);
   const prevStatusMapRef = useRef<Record<string, string>>({});
   const programmaticScrollUntilRef = useRef(0);
-  const lastHighlightedRef = useRef<string | null>(null);
+  const lastHighlightNonceRef = useRef(0);
 
   const stopAudio = useCallback(() => {
     const cur = audioElRef.current;
@@ -120,7 +127,8 @@ export const TimelinePanel: React.FC = () => {
       cur.onerror = null;
       try {
         cur.pause();
-        cur.src = '';
+        cur.removeAttribute('src');
+        cur.load();
       } catch {
         // ignore
       }
@@ -206,25 +214,30 @@ export const TimelinePanel: React.FC = () => {
 
   useEffect(() => {
     if (!highlightedUtteranceId) {
-      lastHighlightedRef.current = null;
       return;
     }
-    if (lastHighlightedRef.current === highlightedUtteranceId) return;
+    if (lastHighlightNonceRef.current === highlightNonce) return;
     const idx = filteredUtterances.findIndex((u) => u.id === highlightedUtteranceId);
     if (idx < 0 && (searchText || filterSpeakerId || starredOnly)) {
-      // Clear filters first; next render will have the full list and scroll cleanly
       setSearchText('');
       setFilterSpeakerId('');
       setStarredOnly(false);
       return;
     }
     if (idx >= 0) {
-      lastHighlightedRef.current = highlightedUtteranceId;
+      lastHighlightNonceRef.current = highlightNonce;
       setAutoFollow(false);
-      programmaticScrollUntilRef.current = Date.now() + 600;
+      programmaticScrollUntilRef.current = Date.now() + 800;
       virtualizer.scrollToIndex(idx, { align: 'center', behavior: 'auto' });
+      // Re-align after two frames once dynamic virtual item heights are measured to eliminate jump drift
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          programmaticScrollUntilRef.current = Date.now() + 450;
+          virtualizer.scrollToIndex(idx, { align: 'center', behavior: 'auto' });
+        });
+      });
     }
-  }, [highlightedUtteranceId, filteredUtterances, searchText, filterSpeakerId, starredOnly, virtualizer]);
+  }, [highlightedUtteranceId, highlightNonce, filteredUtterances, searchText, filterSpeakerId, starredOnly, virtualizer]);
 
   const draftSignature = useMemo(
     () => draftList.map((d) => `${d.channel}:${d.raw_text.length}:${(d.draft_translation || '').length}`).join('|'),
@@ -309,7 +322,8 @@ export const TimelinePanel: React.FC = () => {
   const handleRetryRefine = (u: Utterance) =>
     runGuarded(`retry:${u.id}`, async () => {
       try {
-        await api.retryRefine(u.id);
+        const res = await api.retryRefine(u.id);
+        if (res.utterance) upsertUtterance(res.utterance);
       } catch (err) {
         pushToast('error', (err as Error).message);
       }
@@ -333,6 +347,8 @@ export const TimelinePanel: React.FC = () => {
     if (wasSame) return;
 
     const audio = new Audio(`/api/utterances/${u.id}/audio?t=${Date.now()}`);
+    audio.playbackRate = playbackRate;
+    let errored = false;
     audioElRef.current = audio;
     setPlayingAudioId(u.id);
     audio.onended = () => {
@@ -341,30 +357,53 @@ export const TimelinePanel: React.FC = () => {
     };
     audio.onerror = () => {
       if (audioElRef.current !== audio) return;
+      errored = true;
       stopAudio();
       pushToast('warning', '无本地录音片段');
     };
-    audio.play().catch(() => {
-      if (audioElRef.current === audio) stopAudio();
+    audio.play().catch((err) => {
+      if (audioElRef.current !== audio) return;
+      stopAudio();
+      if (!errored && (err as Error)?.name !== 'AbortError') {
+        pushToast('warning', '音频播放失败，请重试');
+      }
     });
+  };
+
+  const handleCyclePlaybackRate = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const next: 1 | 1.25 | 1.5 = playbackRate === 1 ? 1.25 : playbackRate === 1.25 ? 1.5 : 1;
+    setPlaybackRate(next);
+    if (audioElRef.current) {
+      audioElRef.current.playbackRate = next;
+    }
   };
 
   const handleAskAdvisor = (u: Utterance, mode: 'analyze' | 'question') =>
     runGuarded(`adv:${u.id}:${mode}`, async () => {
       if (!meeting) return;
+      const targetMeetingId = meeting.id;
+      if (useMeetingStore.getState().advisorBusyByMeeting[targetMeetingId]) {
+        pushToast('info', '参谋正在分析中，请稍候…');
+        return;
+      }
       setAdvisorTab('advisor');
+      setAdvisorBusy(targetMeetingId, true);
       const hint =
         mode === 'question'
-          ? '请重点针对这条发言，拟 2~3 个礼貌、自然、可直接照念的地道英文追问。'
-          : '请拆解这条发言背后的深层意图、隐含前提与我方背景资料的关联或矛盾点。';
+          ? '请重点针对这条发言，结合全场上下文给出 2~3 个自然好念的地道 Easy 英文追问。'
+          : '请深度拆解这条发言背后的逻辑链条、潜台词、漏洞风险，以及与前文或背景文档的矛盾点。';
       try {
-        await api.triggerAdvisor(meeting.id, {
+        const res = await api.triggerAdvisor(targetMeetingId, {
           trigger_type: 'utterance_action',
           utterance_ids: [u.id],
           action_hint: hint,
         });
+        if (res.card) prependAdvisorCard(res.card);
       } catch (err) {
         pushToast('error', (err as Error).message);
+      } finally {
+        setAdvisorBusy(targetMeetingId, false);
       }
     });
 
@@ -401,6 +440,7 @@ export const TimelinePanel: React.FC = () => {
 
   const handleMergeSpeaker = (sourceSpeakerId: string, targetSpeakerId: string) =>
     runGuarded(`merge:${sourceSpeakerId}`, async () => {
+      const targetMeetingId = meeting?.id;
       const srcName = speakerMap[sourceSpeakerId]?.display_name || '该说话人';
       const tgtName = speakerMap[targetSpeakerId]?.display_name || '目标说话人';
       if (!window.confirm(`确认将本场所有「${srcName}」的发言合并到「${tgtName}」？（合并后不可撤销）`)) {
@@ -408,6 +448,7 @@ export const TimelinePanel: React.FC = () => {
       }
       try {
         const res = await api.mergeSpeaker(sourceSpeakerId, targetSpeakerId);
+        if (useMeetingStore.getState().activeMeetingId !== targetMeetingId) return;
         if (filterSpeakerId === sourceSpeakerId) {
           setFilterSpeakerId(targetSpeakerId);
         }
@@ -440,10 +481,17 @@ export const TimelinePanel: React.FC = () => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file || !meeting) return;
+    const targetMeetingId = meeting.id;
     setImportBusy(true);
     try {
-      const res = await api.importAudioFile(meeting.id, file);
-      pushToast('info', `已导入 ${res.imported_utterances} 条`);
+      const res = await api.importAudioFile(targetMeetingId, file);
+      if (useMeetingStore.getState().activeMeetingId === targetMeetingId) {
+        const snap = await api.getSnapshot(targetMeetingId).catch(() => null);
+        if (snap && useMeetingStore.getState().activeMeetingId === targetMeetingId) {
+          applySnapshot(snap);
+        }
+      }
+      pushToast('info', `已导入 ${res.imported_utterances} 条，正在后台精译`);
     } catch (err) {
       pushToast('error', (err as Error).message);
     } finally {
@@ -687,7 +735,7 @@ export const TimelinePanel: React.FC = () => {
                                   role: sp.role,
                                 })
                               }
-                              className="tactile max-w-[140px] truncate rounded-[8px] px-2 py-0.5 text-[11.5px] font-semibold"
+                              className="tactile max-w-[112px] truncate rounded-[6px] px-1.5 py-[1px] text-[10.5px] font-bold leading-[1.45]"
                               style={speakerBadgeStyle(sp.color_token)}
                             >
                               {sp.display_name}
@@ -722,14 +770,14 @@ export const TimelinePanel: React.FC = () => {
                         </div>
                       </div>
 
-                      {/* Floating frosted hover action bar (never collides with metadata) */}
+                      {/* Floating frosted hover action bar (never collides with bottom playback controls) */}
                       <div
-                        className="shadow-nav-pill pointer-events-none absolute right-3 top-2.5 z-10 flex items-center gap-0.5 whitespace-nowrap rounded-[10px] px-1 py-0.5 opacity-0 backdrop-blur-md transition duration-150 group-hover:pointer-events-auto group-hover:opacity-100"
+                        className="shadow-nav-pill pointer-events-none absolute right-2.5 top-2 z-10 flex items-center gap-0.5 whitespace-nowrap rounded-[10px] px-1 py-0.5 opacity-0 backdrop-blur-md transition duration-150 group-hover:pointer-events-auto group-hover:opacity-100"
                         style={{ background: 'var(--bg-canvas-header)' }}
                       >
                         <button
                           onClick={() => handlePlayAudio(u)}
-                          title="播放原声"
+                          title={playingAudioId === u.id ? '停止播放' : '播放原声'}
                           className="tactile shrink-0 rounded-[7px] bg-transparent p-1.5 hover:bg-[var(--surface)]"
                           style={{
                             color:
@@ -865,6 +913,38 @@ export const TimelinePanel: React.FC = () => {
                           {transBlock}
                         </>
                       )}
+
+                      {playingAudioId === u.id && (
+                        <div className="mt-2.5 flex items-center justify-between border-t pt-2" style={{ borderColor: 'var(--hairline)' }}>
+                          <div
+                            className="inline-flex items-center gap-1.5 rounded-[8px] px-2 py-0.5 text-[11px] font-medium"
+                            style={{ background: 'var(--selected-fill)', color: 'var(--selected-ink)' }}
+                          >
+                            <Volume2 size={11} className="animate-pulse" />
+                            <span>正在播放原声</span>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={handleCyclePlaybackRate}
+                              title="切换播放倍速"
+                              className="tactile font-mono-meta rounded-[7px] px-2 py-0.5 text-[11px] font-medium"
+                              style={{ background: 'var(--bg-canvas)', color: 'var(--ink-secondary)' }}
+                            >
+                              {playbackRate}x
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => stopAudio()}
+                              title="停止播放"
+                              className="tactile rounded-[7px] px-2 py-0.5 text-[11px] font-medium"
+                              style={{ background: 'var(--selected-fill)', color: 'var(--selected-ink)' }}
+                            >
+                              停止
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </article>
                   </div>
                 );
@@ -885,7 +965,7 @@ export const TimelinePanel: React.FC = () => {
                   className="mb-3 rounded-[16px] px-4 py-3"
                   style={{ background: 'var(--selected-fill)' }}
                 >
-                  <div className="mb-1 flex items-center gap-2 text-[11px]" style={{ color: 'var(--selected-ink)' }}>
+                  <div className="mb-1 flex items-center gap-1.5 text-[10.5px] font-bold" style={{ color: 'var(--selected-ink)' }}>
                     <span className="recording-dot h-1.5 w-1.5 rounded-full" style={{ background: 'var(--selected-badge)' }} />
                     <span>{sp ? sp.display_name : fallbackName}</span>
                   </div>

@@ -3,24 +3,33 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import json
+import logging
 import re
+import tempfile
 import zipfile
 from datetime import datetime
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Awaitable, Callable
 
-from app.audio.exporter import export_meeting_audio
+from app.audio.exporter import export_meeting_audio_to_file
 from app.context.memory import ROLE_LABELS, ContextAssembler, format_timestamp_ms
 from app.db.repository import MeetingRepository
-from app.llm.router import LLMRouter
+from app.llm.router import LLMRouter, LLMUsage
 from app.pipeline.prompts import build_post_meeting_review_messages
+
+logger = logging.getLogger("meeting_ai.pipeline.reviewer")
+
+BroadcastFn = Callable[[str, dict], Awaitable[None]]
 
 
 def _safe_filename(name: str, fallback: str = "meeting") -> str:
     cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", (name or "").strip()).strip(" ._")
     return (cleaned or fallback)[:48]
+
+
+def _md_cell(val: Any) -> str:
+    return str(val or "").replace("|", "\\|").replace("\r", " ").replace("\n", " ").strip()
 
 
 def _format_local_datetime(iso_str: str | None) -> str:
@@ -39,10 +48,34 @@ class MeetingReviewer:
         repo: MeetingRepository,
         llm_router: LLMRouter,
         assembler: ContextAssembler,
+        broadcast: BroadcastFn | None = None,
     ) -> None:
         self.repo = repo
         self.llm_router = llm_router
         self.assembler = assembler
+        self.broadcast = broadcast
+        self._review_locks: dict[str, asyncio.Lock] = {}
+
+    def _get_review_lock(self, meeting_id: str) -> asyncio.Lock:
+        lock = self._review_locks.get(meeting_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._review_locks[meeting_id] = lock
+        return lock
+
+    def release_meeting_resources(self, meeting_id: str) -> None:
+        self._review_locks.pop(meeting_id, None)
+
+    async def _broadcast_meeting_update(self, meeting_id: str, cost_usd: float | None = None) -> None:
+        if not self.broadcast:
+            return
+        m = self.repo.get_meeting(meeting_id)
+        if m:
+            await self.broadcast(meeting_id, {"type": "meeting_updated", "meeting": m})
+        if cost_usd is not None:
+            await self.broadcast(
+                meeting_id, {"type": "cost_updated", "estimated_cost_usd": round(cost_usd, 5)}
+            )
 
     def _collect_review_inputs(self, meeting_id: str) -> dict[str, Any]:
         meeting = self.repo.get_meeting(meeting_id)
@@ -50,9 +83,9 @@ class MeetingReviewer:
             raise ValueError("会议不存在")
 
         ctx = self.assembler.assemble(meeting_id, recent_limit=20)
-        docs_corpus = self.assembler.build_docs_corpus(meeting_id, max_chars=20000)
+        docs_corpus = self.assembler.build_docs_corpus(meeting_id, max_chars=14000)
         full_transcript, _, _ = self.assembler.build_full_transcript(
-            meeting_id, max_chars=85000, tail_chars=75000
+            meeting_id, max_chars=80000, tail_chars=70000
         )
         speakers = {s["id"]: s for s in self.repo.list_speakers(meeting_id)}
         utts = self.repo.list_utterances(meeting_id)
@@ -82,9 +115,14 @@ class MeetingReviewer:
             block_parts = [f"- {span}[{c.get('topic_tag', '')}] {c.get('insight_zh', '')}"]
             for sec in c.get("sections") or []:
                 if isinstance(sec, dict) and sec.get("title"):
-                    block_parts.append(f"  · 板块「{sec['title']}」({sec.get('time_range', '')})：{sec.get('tldr', '')}")
+                    block_parts.append(f"  · 事件「{sec['title']}」({sec.get('time_range', '')})：{sec.get('tldr', '')}")
+                    for lp in sec.get("logic_points") or []:
+                        block_parts.append(f"    - {lp}")
                     for rk in sec.get("subtext_and_risks") or []:
                         block_parts.append(f"    ! 潜台词/风险：{rk}")
+                    for q in sec.get("questions") or []:
+                        if isinstance(q, dict) and q.get("angle_zh"):
+                            block_parts.append(f"    ? 追问：{q['angle_zh']}")
             for gap in c.get("gaps_and_advice") or []:
                 block_parts.append(f"  · 把关建议：{gap}")
             for q in c.get("questions") or []:
@@ -100,11 +138,6 @@ class MeetingReviewer:
             img_tag = " [附截屏]" if msg.get("image_path") else ""
             chat_lines.append(f"- **{role_lbl}**{img_tag}：{(msg.get('content') or '').strip()[:1200]}")
 
-        glossary_lines = [
-            f"- {g['source_term']} => {g.get('target_term', '')} ({g.get('note', '')})"
-            for g in glossary
-        ]
-
         return {
             "meeting": meeting,
             "ctx": ctx,
@@ -118,10 +151,13 @@ class MeetingReviewer:
             "advisor_highlights": "\n".join(advisor_lines),
             "chat_highlights": "\n".join(chat_lines),
             "transcript_excerpt": full_transcript,
-            "glossary_text": "\n".join(glossary_lines),
         }
 
     async def generate_review(self, meeting_id: str) -> str:
+        async with self._get_review_lock(meeting_id):
+            return await self._generate_review_locked(meeting_id)
+
+    async def _generate_review_locked(self, meeting_id: str) -> str:
         data = self._collect_review_inputs(meeting_id)
         slot = self.llm_router.get_slot("llm_advisor")
         if not slot.api_key.strip():
@@ -129,6 +165,7 @@ class MeetingReviewer:
                 data["meeting"], data["utts"], data["speakers"], data["cards"], data["glossary"]
             )
             self.repo.update_meeting(meeting_id, review_markdown=md)
+            await self._broadcast_meeting_update(meeting_id)
             return md
 
         messages = build_post_meeting_review_messages(
@@ -139,60 +176,73 @@ class MeetingReviewer:
             advisor_highlights=data["advisor_highlights"],
             chat_highlights=data["chat_highlights"],
             transcript_excerpt=data["transcript_excerpt"],
-            glossary_text=data["glossary_text"],
         )
         resp = await self.llm_router.complete(
-            "llm_advisor", messages, max_tokens=16384, reasoning_effort="max"
+            "llm_advisor", messages, max_tokens=40960, reasoning_effort="max"
         )
-        self.repo.add_meeting_cost(meeting_id, resp.usage.estimated_cost_usd)
+        total_cost = self.repo.add_meeting_cost(meeting_id, resp.usage.estimated_cost_usd)
         md = resp.content.strip()
+        if not md:
+            raise ValueError("模型未返回复盘内容，请检查槽位 2 配置")
         self.repo.update_meeting(meeting_id, review_markdown=md)
+        await self._broadcast_meeting_update(meeting_id, cost_usd=total_cost)
         return md
 
     async def stream_review(self, meeting_id: str) -> AsyncIterator[dict[str, Any]]:
         """Stream full-context ultimate Report Markdown incrementally via SSE and persist on completion."""
-        data = self._collect_review_inputs(meeting_id)
-        slot = self.llm_router.get_slot("llm_advisor")
-        if not slot.api_key.strip():
-            md = self._build_offline_review_markdown(
-                data["meeting"], data["utts"], data["speakers"], data["cards"], data["glossary"]
+        async with self._get_review_lock(meeting_id):
+            data = self._collect_review_inputs(meeting_id)
+            slot = self.llm_router.get_slot("llm_advisor")
+            if not slot.api_key.strip():
+                md = self._build_offline_review_markdown(
+                    data["meeting"], data["utts"], data["speakers"], data["cards"], data["glossary"]
+                )
+                self.repo.update_meeting(meeting_id, review_markdown=md)
+                await self._broadcast_meeting_update(meeting_id)
+                yield {"type": "delta", "text": md}
+                yield {"type": "done", "review_markdown": md}
+                return
+
+            messages = build_post_meeting_review_messages(
+                l1_static_anchor=data["ctx"].l1_static_anchor,
+                docs_corpus=data["docs_corpus"],
+                latest_digest_text=data["ctx"].l2_rolling_digest,
+                starred_text=data["starred_text"],
+                advisor_highlights=data["advisor_highlights"],
+                chat_highlights=data["chat_highlights"],
+                transcript_excerpt=data["transcript_excerpt"],
             )
+            chunks: list[str] = []
+            stream_usage: LLMUsage | None = None
+            async for kind, delta in self.llm_router.stream_chat_events(
+                "llm_advisor", messages, max_tokens=40960, reasoning_effort="max"
+            ):
+                if kind == "thinking":
+                    yield {"type": "thinking", "text": str(delta)}
+                elif kind == "usage" and isinstance(delta, LLMUsage):
+                    stream_usage = delta
+                elif kind == "content":
+                    txt = str(delta)
+                    chunks.append(txt)
+                    yield {"type": "delta", "text": txt}
+
+            md = "".join(chunks).strip()
+            if not md:
+                raise ValueError("模型未返回复盘内容，请检查槽位 2 配置")
+            total_cost: float | None = None
+            if stream_usage and stream_usage.estimated_cost_usd > 0:
+                total_cost = self.repo.add_meeting_cost(meeting_id, stream_usage.estimated_cost_usd)
             self.repo.update_meeting(meeting_id, review_markdown=md)
-            yield {"type": "delta", "text": md}
+            await self._broadcast_meeting_update(meeting_id, cost_usd=total_cost)
             yield {"type": "done", "review_markdown": md}
-            return
-
-        messages = build_post_meeting_review_messages(
-            l1_static_anchor=data["ctx"].l1_static_anchor,
-            docs_corpus=data["docs_corpus"],
-            latest_digest_text=data["ctx"].l2_rolling_digest,
-            starred_text=data["starred_text"],
-            advisor_highlights=data["advisor_highlights"],
-            chat_highlights=data["chat_highlights"],
-            transcript_excerpt=data["transcript_excerpt"],
-            glossary_text=data["glossary_text"],
-        )
-        chunks: list[str] = []
-        async for kind, delta in self.llm_router.stream_chat_events(
-            "llm_advisor", messages, max_tokens=16384, reasoning_effort="max"
-        ):
-            if kind == "thinking":
-                yield {"type": "thinking", "text": delta}
-            else:
-                chunks.append(delta)
-                yield {"type": "delta", "text": delta}
-
-        md = "".join(chunks).strip()
-        if not md:
-            raise ValueError("模型未返回复盘内容，请检查槽位 2 配置")
-        self.repo.update_meeting(meeting_id, review_markdown=md)
-        yield {"type": "done", "review_markdown": md}
 
     # ───────────────────────── Polished Markdown Documents ─────────────────────────
 
-    def build_summary_report_md(self, meeting_id: str) -> str:
+    def build_summary_report_md(
+        self, meeting_id: str, *, snap: dict[str, Any] | None = None
+    ) -> str:
         """01_完整会议总结报告.md: Directly uses the ultimate post-meeting Report (unified with 复盘)."""
-        snap = self.repo.get_meeting_snapshot(meeting_id)
+        snap = snap or self.repo.get_meeting_snapshot(meeting_id)
         if not snap:
             raise ValueError("会议不存在")
         m = snap["meeting"]
@@ -213,7 +263,6 @@ class MeetingReviewer:
             parts.append(review_md)
             return "\n".join(parts).strip() + "\n"
 
-        # Offline fallback when no LLM review has been generated yet
         speakers = {s["id"]: s for s in (snap.get("speakers") or [])}
         offline = self._build_offline_review_markdown(
             m, utts, speakers, snap.get("advisor_cards") or [], snap.get("glossary") or []
@@ -221,9 +270,11 @@ class MeetingReviewer:
         parts.append(offline)
         return "\n".join(parts).strip() + "\n"
 
-    def build_bilingual_transcript_md(self, meeting_id: str) -> str:
+    def build_bilingual_transcript_md(
+        self, meeting_id: str, *, snap: dict[str, Any] | None = None
+    ) -> str:
         """02_完整双语实录.md: Clean editorial bilingual transcript with timestamps, roles & stars."""
-        snap = self.repo.get_meeting_snapshot(meeting_id)
+        snap = snap or self.repo.get_meeting_snapshot(meeting_id)
         if not snap:
             raise ValueError("会议不存在")
         m = snap["meeting"]
@@ -278,9 +329,11 @@ class MeetingReviewer:
 
         return "\n".join(parts).strip() + "\n"
 
-    def build_meeting_info_and_glossary_md(self, meeting_id: str) -> str:
+    def build_meeting_info_and_glossary_md(
+        self, meeting_id: str, *, snap: dict[str, Any] | None = None
+    ) -> str:
         """03_会议信息与术语表.md: Metadata, background summary, speakers, glossary table & docs index."""
-        snap = self.repo.get_meeting_snapshot(meeting_id)
+        snap = snap or self.repo.get_meeting_snapshot(meeting_id)
         if not snap:
             raise ValueError("会议不存在")
         m = snap["meeting"]
@@ -289,7 +342,6 @@ class MeetingReviewer:
         glossary = snap["glossary"]
         docs = snap["docs"]
 
-        # Count utterances per speaker
         spk_counts: dict[str, int] = {}
         for u in utts:
             sid = u["speaker_id"]
@@ -302,13 +354,13 @@ class MeetingReviewer:
             "",
             "| 项目 | 内容 |",
             "| :--- | :--- |",
-            f"| 会议标题 | {m['title']} |",
+            f"| 会议标题 | {_md_cell(m['title'])} |",
             f"| 创建时间 | {_format_local_datetime(m.get('created_at'))} |",
             f"| 录制时长 | {format_timestamp_ms(int(m.get('duration_sec', 0)) * 1000)} |",
-            f"| 会议主题 | {m.get('topic') or '未填写'} |",
-            f"| 专业领域 | {m.get('domain') or '未填写'} |",
-            f"| 会议目标 | {m.get('goal') or '未填写'} |",
-            f"| 我方立场 | {m.get('user_stance') or '未填写'} |",
+            f"| 会议主题 | {_md_cell(m.get('topic') or '未填写')} |",
+            f"| 专业领域 | {_md_cell(m.get('domain') or '未填写')} |",
+            f"| 会议目标 | {_md_cell(m.get('goal') or '未填写')} |",
+            f"| 我方立场 | {_md_cell(m.get('user_stance') or '未填写')} |",
             "",
         ]
 
@@ -320,7 +372,7 @@ class MeetingReviewer:
             parts.extend(["| 名称 | 角色 | 发言条数 |", "| :--- | :--- | :---: |"])
             for s in speakers:
                 role_zh = ROLE_LABELS.get(s.get("role", "other"), "参会人")
-                parts.append(f"| {s['display_name']} | {role_zh} | {spk_counts.get(s['id'], 0)} |")
+                parts.append(f"| {_md_cell(s['display_name'])} | {role_zh} | {spk_counts.get(s['id'], 0)} |")
             parts.append("")
         else:
             parts.extend(["（暂无参会人记录）", ""])
@@ -329,10 +381,9 @@ class MeetingReviewer:
         if glossary:
             parts.extend(["| 原词 | 译法 | 备注 |", "| :--- | :--- | :--- |"])
             for g in glossary:
-                src = (g.get("source_term") or "").replace("|", "\\|")
-                tgt = (g.get("target_term") or "").replace("|", "\\|")
-                note = (g.get("note") or "").replace("|", "\\|")
-                parts.append(f"| {src} | {tgt} | {note} |")
+                parts.append(
+                    f"| {_md_cell(g.get('source_term'))} | {_md_cell(g.get('target_term'))} | {_md_cell(g.get('note'))} |"
+                )
             parts.append("")
         else:
             parts.extend(["（本场未配置术语表）", ""])
@@ -351,36 +402,9 @@ class MeetingReviewer:
     async def export_archive_zip(
         self, meeting_id: str, *, ensure_ai_summary: bool = True
     ) -> tuple[bytes, str]:
-        """
-        Build a complete, self-contained meeting ZIP archive:
-          - 01_完整会议总结报告.md (AI synthesis across ALL contexts: docs, digest, advisor, chat, transcript)
-          - 02_完整双语实录.md
-          - 03_会议信息与术语表.md
-          - 04_完整会议录音.mp3 (or .wav fallback if ffmpeg missing)
-          - 05_背景文档与截图/ (original uploaded docs + pasted screenshots)
-          - 06_原始数据备份.json
-        """
-        m = self.repo.get_meeting(meeting_id)
-        if not m:
-            raise ValueError("会议不存在")
-
-        # Generate ultimate AI summary automatically if not generated yet and LLM key is ready
-        if ensure_ai_summary and not (m.get("review_markdown") or "").strip():
-            has_content = bool(self.repo.list_utterances(meeting_id) or self.repo.list_chat_messages(meeting_id))
-            slot = self.llm_router.get_slot("llm_advisor")
-            if has_content and slot.api_key.strip():
-                await self.generate_review(meeting_id)
-
-        # Mix and encode full audio in worker thread so event loop stays responsive
-        audio_result = await asyncio.to_thread(export_meeting_audio, self.repo, meeting_id, prefer_mp3=True)
-
-        # Fetch full snapshot once instead of 5 redundant full-table DB reads
-        snap = self.repo.get_meeting_snapshot(meeting_id)
-        if not snap:
-            raise ValueError("会议不存在")
-
-        zip_path, zip_name = await asyncio.to_thread(
-            self._build_archive_zip_file_sync, snap, audio_result
+        """Compatibility helper returning ZIP bytes."""
+        zip_path, zip_name, _fallback = await self.export_archive_zip_file(
+            meeting_id, ensure_ai_summary=ensure_ai_summary
         )
         try:
             return zip_path.read_bytes(), zip_name
@@ -389,36 +413,63 @@ class MeetingReviewer:
 
     async def export_archive_zip_file(
         self, meeting_id: str, *, ensure_ai_summary: bool = True
-    ) -> tuple[Path, str]:
-        """Stream-friendly ZIP archive builder writing to a temporary file off the event loop."""
+    ) -> tuple[Path, str, bool]:
+        """
+        Stream-friendly, low-memory ZIP archive builder off the event loop.
+        Returns (tmp_zip_path, zip_filename, review_used_fallback).
+        If automatic AI review fails (e.g. network/quota), falls back cleanly to offline report
+        so local audio MP3, bilingual transcript & JSON backup are NEVER blocked!
+        """
         m = self.repo.get_meeting(meeting_id)
         if not m:
             raise ValueError("会议不存在")
 
-        if ensure_ai_summary and not (m.get("review_markdown") or "").strip():
-            has_content = bool(self.repo.list_utterances(meeting_id) or self.repo.list_chat_messages(meeting_id))
-            slot = self.llm_router.get_slot("llm_advisor")
-            if has_content and slot.api_key.strip():
-                await self.generate_review(meeting_id)
+        review_fallback = False
+        if ensure_ai_summary:
+            async with self._get_review_lock(meeting_id):
+                fresh = self.repo.get_meeting(meeting_id) or m
+                if not (fresh.get("review_markdown") or "").strip():
+                    has_content = bool(
+                        self.repo.list_utterances(meeting_id) or self.repo.list_chat_messages(meeting_id)
+                    )
+                    slot = self.llm_router.get_slot("llm_advisor")
+                    if has_content and slot.api_key.strip():
+                        try:
+                            await self._generate_review_locked(meeting_id)
+                        except Exception as exc:
+                            logger.warning(
+                                "Auto-review during ZIP export failed for %s (%s); falling back to offline summary",
+                                meeting_id,
+                                exc,
+                            )
+                            review_fallback = True
 
-        audio_result = await asyncio.to_thread(export_meeting_audio, self.repo, meeting_id, prefer_mp3=True)
-        snap = self.repo.get_meeting_snapshot(meeting_id)
-        if not snap:
-            raise ValueError("会议不存在")
-
-        return await asyncio.to_thread(self._build_archive_zip_file_sync, snap, audio_result)
+        audio_file_res = await asyncio.to_thread(
+            export_meeting_audio_to_file, self.repo, meeting_id, prefer_mp3=True
+        )
+        try:
+            snap = await asyncio.to_thread(self.repo.get_meeting_snapshot, meeting_id)
+            if not snap:
+                raise ValueError("会议不存在")
+            zip_path, zip_name = await asyncio.to_thread(
+                self._build_archive_zip_file_sync, snap, audio_file_res
+            )
+            return zip_path, zip_name, review_fallback
+        finally:
+            if audio_file_res:
+                audio_file_res[0].unlink(missing_ok=True)
 
     def _build_archive_zip_file_sync(
-        self, snap: dict[str, Any], audio_result: tuple[bytes, str, str] | None
+        self, snap: dict[str, Any], audio_file_res: tuple[Path, str, str] | None
     ) -> tuple[Path, str]:
-        import tempfile
         from app.config import UPLOADS_DIR
 
         m = snap["meeting"]
         meeting_id = m["id"]
-        summary_md = self.build_summary_report_md(meeting_id)
-        transcript_md = self.build_bilingual_transcript_md(meeting_id)
-        info_md = self.build_meeting_info_and_glossary_md(meeting_id)
+        # Reuse the single consistent snapshot across all 4 exported documents
+        summary_md = self.build_summary_report_md(meeting_id, snap=snap)
+        transcript_md = self.build_bilingual_transcript_md(meeting_id, snap=snap)
+        info_md = self.build_meeting_info_and_glossary_md(meeting_id, snap=snap)
         backup_json = json.dumps(snap, ensure_ascii=False, indent=2)
 
         safe_title = _safe_filename(m.get("title") or "meeting")
@@ -429,65 +480,72 @@ class MeetingReviewer:
         tmp_zip_path = Path(tf.name)
         tf.close()
 
-        with zipfile.ZipFile(tmp_zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr(f"{root_folder}/01_完整会议总结报告.md", summary_md.encode("utf-8"))
-            zf.writestr(f"{root_folder}/02_完整双语实录.md", transcript_md.encode("utf-8"))
-            zf.writestr(f"{root_folder}/03_会议信息与术语表.md", info_md.encode("utf-8"))
+        try:
+            with zipfile.ZipFile(tmp_zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(f"{root_folder}/01_完整会议总结报告.md", summary_md.encode("utf-8"))
+                zf.writestr(f"{root_folder}/02_完整双语实录.md", transcript_md.encode("utf-8"))
+                zf.writestr(f"{root_folder}/03_会议信息与术语表.md", info_md.encode("utf-8"))
 
-            if audio_result:
-                audio_bytes, ext, _mime = audio_result
-                zf.writestr(
-                    f"{root_folder}/04_完整会议录音.{ext}",
-                    audio_bytes,
-                    compress_type=zipfile.ZIP_STORED if ext == "mp3" else zipfile.ZIP_DEFLATED,
-                )
+                if audio_file_res:
+                    audio_path, ext, _mime = audio_file_res
+                    zf.write(
+                        audio_path,
+                        arcname=f"{root_folder}/04_完整会议录音.{ext}",
+                        compress_type=zipfile.ZIP_STORED if ext == "mp3" else zipfile.ZIP_DEFLATED,
+                    )
 
-            used_names: set[str] = set()
+                used_names: set[str] = set()
 
-            def _unique_asset_name(raw_name: str) -> str:
-                base = Path(raw_name).name or "file"
-                if base not in used_names:
-                    used_names.add(base)
-                    return base
-                stem = Path(base).stem
-                suf = Path(base).suffix
-                i = 2
-                while f"{stem}_{i}{suf}" in used_names:
-                    i += 1
-                final = f"{stem}_{i}{suf}"
-                used_names.add(final)
-                return final
+                def _unique_asset_name(raw_name: str) -> str:
+                    base = Path(raw_name).name or "file"
+                    if base not in used_names:
+                        used_names.add(base)
+                        return base
+                    stem = Path(base).stem
+                    suf = Path(base).suffix
+                    i = 2
+                    while f"{stem}_{i}{suf}" in used_names:
+                        i += 1
+                    final = f"{stem}_{i}{suf}"
+                    used_names.add(final)
+                    return final
 
-            def _safe_pack_file(raw_path: str, display_name: str) -> None:
-                if not raw_path:
-                    return
-                try:
-                    fp = Path(raw_path).resolve()
-                    if fp.is_relative_to(uploads_root) and fp.is_file():
-                        arc = f"{root_folder}/05_背景文档与截图/{_unique_asset_name(display_name or fp.name)}"
-                        zf.write(fp, arcname=arc)
-                except Exception:
-                    pass
+                def _safe_pack_file(raw_path: str, display_name: str) -> None:
+                    if not raw_path:
+                        return
+                    try:
+                        fp = Path(raw_path).resolve()
+                        if fp.is_relative_to(uploads_root) and fp.is_file():
+                            arc = f"{root_folder}/05_背景文档与截图/{_unique_asset_name(display_name or fp.name)}"
+                            zf.write(fp, arcname=arc)
+                    except Exception:
+                        pass
 
-            for doc in snap.get("docs") or []:
-                _safe_pack_file(doc.get("file_path") or "", doc.get("filename") or "")
+                for doc in snap.get("docs") or []:
+                    _safe_pack_file(doc.get("file_path") or "", doc.get("filename") or "")
 
-            for msg in snap.get("chat_messages") or []:
-                ip = msg.get("image_path") or ""
-                _safe_pack_file(ip, Path(ip).name if ip else "")
+                for msg in snap.get("chat_messages") or []:
+                    ip = msg.get("image_path") or ""
+                    _safe_pack_file(ip, Path(ip).name if ip else "")
 
-            zf.writestr(f"{root_folder}/06_原始数据备份.json", backup_json.encode("utf-8"))
+                zf.writestr(f"{root_folder}/06_原始数据备份.json", backup_json.encode("utf-8"))
+        except Exception:
+            tmp_zip_path.unlink(missing_ok=True)
+            raise
 
         return tmp_zip_path, f"{safe_title}_会议档案.zip"
 
     def export_markdown(self, meeting_id: str) -> str:
-        """Combined single-file Markdown export (Summary + Info/Glossary + Full Bilingual Transcript)."""
+        """Combined single-file Markdown export using one consistent snapshot."""
+        snap = self.repo.get_meeting_snapshot(meeting_id)
+        if not snap:
+            raise ValueError("会议不存在")
         return (
-            self.build_summary_report_md(meeting_id)
+            self.build_summary_report_md(meeting_id, snap=snap)
             + "\n---\n\n"
-            + self.build_meeting_info_and_glossary_md(meeting_id)
+            + self.build_meeting_info_and_glossary_md(meeting_id, snap=snap)
             + "\n---\n\n"
-            + self.build_bilingual_transcript_md(meeting_id)
+            + self.build_bilingual_transcript_md(meeting_id, snap=snap)
         )
 
     def export_json(self, meeting_id: str) -> str:
@@ -530,5 +588,5 @@ class MeetingReviewer:
             lines.append("- 待整理。")
         lines.extend(["", "## 6. 本场核心术语", "| 术语原文 | 中文译法 | 备注 |", "| :--- | :--- | :--- |"])
         for g in glossary:
-            lines.append(f"| {g['source_term']} | {g.get('target_term', '')} | {g.get('note', '')} |")
+            lines.append(f"| {_md_cell(g['source_term'])} | {_md_cell(g.get('target_term', ''))} | {_md_cell(g.get('note', ''))} |")
         return "\n".join(lines)

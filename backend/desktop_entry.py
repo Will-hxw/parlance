@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import logging
 from logging.handlers import RotatingFileHandler
 import multiprocessing
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -24,17 +26,17 @@ _MUTEX_HANDLE = None
 
 
 def _acquire_single_instance_mutex() -> bool:
-    """Acquire an OS-level named mutex on Windows to prevent duplicate launch races."""
+    """Acquire an OS-level named mutex on Windows using thread-safe get_last_error()."""
     global _MUTEX_HANDLE
     if os.name != "nt":
         return True
     try:
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         handle = kernel32.CreateMutexW(None, False, "Local\\ParlanceMeetingAI_SingleInstance")
+        err_code = ctypes.get_last_error()
         if not handle:
             return True
-        already_exists = kernel32.GetLastError() == 183  # ERROR_ALREADY_EXISTS
-        if already_exists:
+        if err_code == 183:  # ERROR_ALREADY_EXISTS
             kernel32.CloseHandle(handle)
             return False
         _MUTEX_HANDLE = handle
@@ -43,12 +45,29 @@ def _acquire_single_instance_mutex() -> bool:
         return True
 
 
+def _show_error_dialog(title: str, message: str) -> None:
+    if os.name == "nt":
+        try:
+            ctypes.windll.user32.MessageBoxW(0, message, title, 0x10)
+        except Exception:
+            pass
+
+
+def _is_port_in_use(host: str, port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.3)
+        return s.connect_ex((host, port)) == 0
+
+
 def _is_server_alive(timeout: float = 0.8) -> bool:
-    """Bypass system HTTP proxies when probing local 127.0.0.1 health endpoint."""
+    """Verify local 127.0.0.1 health endpoint belongs specifically to Parlance."""
     try:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(HEALTH_URL, timeout=timeout) as resp:
-            return resp.status == 200
+            if resp.status != 200:
+                return False
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return isinstance(data, dict) and data.get("service") == "meeting-ai-backend"
     except Exception:
         return False
 
@@ -132,19 +151,30 @@ def main() -> None:
         force=True,
     )
 
+    if _is_port_in_use(HOST, PORT):
+        _show_error_dialog(
+            "Parlance 启动失败",
+            f"本地端口 {HOST}:{PORT} 已被其他程序占用。\n请关闭占用该端口的程序，或在环境变量中设置 PORT=8766 后重新启动。",
+        )
+        return
+
     opener = threading.Thread(target=_wait_and_open_window, daemon=True)
     opener.start()
 
     import uvicorn
     from app.main import app
 
-    uvicorn.run(
-        app,
-        host=HOST,
-        port=PORT,
-        log_config=None,
-        access_log=False,
-    )
+    try:
+        uvicorn.run(
+            app,
+            host=HOST,
+            port=PORT,
+            log_config=None,
+            access_log=False,
+        )
+    except Exception as exc:
+        logging.exception("Parlance server exited unexpectedly")
+        _show_error_dialog("Parlance 启动异常", f"本地服务启动失败：{exc}")
 
 
 if __name__ == "__main__":

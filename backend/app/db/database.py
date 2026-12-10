@@ -188,6 +188,7 @@ class Database:
     def __init__(self, db_path: Path = DB_PATH) -> None:
         self.db_path = db_path
         self._lock = RLock()
+        self._tx_depth = 0
         if str(db_path) != ":memory:":
             ensure_data_dirs()
             db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -227,12 +228,17 @@ class Database:
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
+            self._tx_depth += 1
             try:
                 yield self._conn
-                self._conn.commit()
+                if self._tx_depth == 1:
+                    self._conn.commit()
             except Exception:
-                self._conn.rollback()
+                if self._tx_depth == 1:
+                    self._conn.rollback()
                 raise
+            finally:
+                self._tx_depth -= 1
 
     def query_all(self, sql: str, params: tuple = ()) -> list[dict]:
         with self._lock:
@@ -248,7 +254,8 @@ class Database:
     def execute(self, sql: str, params: tuple = ()) -> None:
         with self._lock:
             self._conn.execute(sql, params)
-            self._conn.commit()
+            if self._tx_depth == 0:
+                self._conn.commit()
 
     def close(self) -> None:
         with self._lock:

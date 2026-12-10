@@ -38,8 +38,18 @@ def list_audio_devices(force_refresh: bool = False) -> dict[str, Any]:
 
     with PORTAUDIO_LOCK:
         now = time.monotonic()
-        if _active_capture_refs > 0 and _cached_result is not None:
-            return _cached_result
+        # NEVER initialize/terminate PortAudio while an active capture session holds WASAPI streams!
+        if _active_capture_refs > 0:
+            if _cached_result is not None:
+                return _cached_result
+            return {
+                "available": True,
+                "error": "",
+                "microphones": [],
+                "loopbacks": [],
+                "default_mic_index": None,
+                "default_loopback_index": None,
+            }
         if not force_refresh and _cached_result is not None and (now - _cached_at) < _CACHE_TTL_SEC:
             return _cached_result
 

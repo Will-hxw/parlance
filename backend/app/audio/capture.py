@@ -345,28 +345,32 @@ class DualAudioCaptureEngine:
     def _run_loop(self, ready_evt: threading.Event, startup_error: list[Exception]) -> None:
         import pyaudiowpatch as pyaudio
 
-        set_capture_active(True)
-        with PORTAUDIO_LOCK:
-            pa = pyaudio.PyAudio()
+        pa = None
         mic_stream: _SingleChannelStream | None = None
         sys_stream: _SingleChannelStream | None = None
-
+        set_capture_active(True)
         try:
-            self.active_devices = {}
-            if self.mode in ("mic", "dual"):
-                mic_stream = _SingleChannelStream(pa, "mic", self.mic_device_index, is_loopback=False)
-                self.active_devices["mic"] = mic_stream.open()
-            if self.mode in ("system", "dual"):
-                sys_stream = _SingleChannelStream(pa, "system", self.system_device_index, is_loopback=True)
-                self.active_devices["system"] = sys_stream.open()
+            with PORTAUDIO_LOCK:
+                pa = pyaudio.PyAudio()
+                self.active_devices = {}
+                if self.mode in ("mic", "dual"):
+                    mic_stream = _SingleChannelStream(pa, "mic", self.mic_device_index, is_loopback=False)
+                    self.active_devices["mic"] = mic_stream.open()
+                if self.mode in ("system", "dual"):
+                    sys_stream = _SingleChannelStream(pa, "system", self.system_device_index, is_loopback=True)
+                    self.active_devices["system"] = sys_stream.open()
         except Exception as exc:
             startup_error.append(exc)
-            if mic_stream:
-                mic_stream.close()
-            if sys_stream:
-                sys_stream.close()
             with PORTAUDIO_LOCK:
-                pa.terminate()
+                if mic_stream:
+                    mic_stream.close()
+                if sys_stream:
+                    sys_stream.close()
+                if pa is not None:
+                    try:
+                        pa.terminate()
+                    except Exception:
+                        pass
             set_capture_active(False)
             ready_evt.set()
             return
@@ -375,6 +379,8 @@ class DualAudioCaptureEngine:
 
         next_tick = time.perf_counter()
         last_watchdog = time.monotonic()
+        rebind_backoff = 2.0
+        rebind_failures = 0
 
         try:
             while not self._stop_event.is_set():
@@ -387,7 +393,6 @@ class DualAudioCaptureEngine:
                     next_tick = time.perf_counter()
 
                 if self._pause_event.is_set():
-                    # Drain queues while paused
                     if sys_stream:
                         sys_stream.pull_frame_40ms()
                     if mic_stream:
@@ -434,45 +439,64 @@ class DualAudioCaptureEngine:
                     )
                     self._emit_packet(pkt)
 
-                # 3. Bluetooth / device hot-swap & idle-stall health watchdog every 2s
+                # 3. Bluetooth / device hot-swap health watchdog with exponential backoff
                 now_mono = time.monotonic()
-                if now_mono - last_watchdog >= 2.0:
+                if now_mono - last_watchdog >= rebind_backoff:
                     last_watchdog = now_mono
                     sys_bad = sys_stream is not None and not sys_stream.is_healthy()
                     mic_bad = mic_stream is not None and not mic_stream.is_healthy()
                     if sys_bad or mic_bad:
                         reason = "系统音频" if sys_bad else "麦克风"
-                        logger.warning("%s stream unhealthy/stalled, rebinding PortAudio safely...", reason)
-                        # CRITICAL: close ALL streams BEFORE terminating PortAudio to avoid deadlock!
-                        if mic_stream is not None:
-                            mic_stream.close()
-                        if sys_stream is not None:
-                            sys_stream.close()
+                        logger.warning("%s stream unhealthy/stalled, rebinding safely (attempt %d)...", reason, rebind_failures + 1)
                         try:
                             with PORTAUDIO_LOCK:
-                                if pa is not None:
-                                    try:
-                                        pa.terminate()
-                                    finally:
-                                        pa = None
-                                pa = pyaudio.PyAudio()
-                            if self.mode in ("system", "dual"):
-                                sys_stream = _SingleChannelStream(pa, "system", None if sys_bad else self.system_device_index, is_loopback=True)
-                                self.active_devices["system"] = sys_stream.open()
-                            if self.mode in ("mic", "dual"):
-                                mic_stream = _SingleChannelStream(pa, "mic", None if mic_bad else self.mic_device_index, is_loopback=False)
-                                self.active_devices["mic"] = mic_stream.open()
+                                # First try rebinding ONLY the failed channel without disrupting the healthy one
+                                if rebind_failures == 0 and pa is not None:
+                                    if sys_bad and sys_stream is not None:
+                                        sys_stream.close()
+                                        sys_stream = _SingleChannelStream(pa, "system", None, is_loopback=True)
+                                        self.active_devices["system"] = sys_stream.open()
+                                    if mic_bad and mic_stream is not None:
+                                        mic_stream.close()
+                                        mic_stream = _SingleChannelStream(pa, "mic", None, is_loopback=False)
+                                        self.active_devices["mic"] = mic_stream.open()
+                                else:
+                                    # Full PortAudio refresh only if single-channel rebind failed
+                                    if mic_stream is not None:
+                                        mic_stream.close()
+                                    if sys_stream is not None:
+                                        sys_stream.close()
+                                    if pa is not None:
+                                        try:
+                                            pa.terminate()
+                                        finally:
+                                            pa = None
+                                    pa = pyaudio.PyAudio()
+                                    if self.mode in ("system", "dual"):
+                                        sys_stream = _SingleChannelStream(pa, "system", None if sys_bad else self.system_device_index, is_loopback=True)
+                                        self.active_devices["system"] = sys_stream.open()
+                                    if self.mode in ("mic", "dual"):
+                                        mic_stream = _SingleChannelStream(pa, "mic", None if mic_bad else self.mic_device_index, is_loopback=False)
+                                        self.active_devices["mic"] = mic_stream.open()
+                            rebind_failures = 0
+                            rebind_backoff = 2.0
                             self._notify(f"检测到{reason}设备静默挂起或切换，已自动无感重连")
                         except Exception as re_err:
-                            logger.error("Failed to rebind audio devices: %s", re_err)
-                            self._notify(f"{reason}设备断开，自动重连失败：{re_err}")
+                            rebind_failures += 1
+                            rebind_backoff = min(20.0, 2.0 * (2 ** min(rebind_failures, 3)))
+                            logger.error("Failed to rebind audio devices (backoff=%.1fs): %s", rebind_backoff, re_err)
+                            if rebind_failures <= 2:
+                                self._notify(f"{reason}设备断开，自动重连失败：{re_err}")
+                    else:
+                        rebind_failures = 0
+                        rebind_backoff = 2.0
         finally:
-            if mic_stream:
-                mic_stream.close()
-            if sys_stream:
-                sys_stream.close()
-            if pa is not None:
-                with PORTAUDIO_LOCK:
+            with PORTAUDIO_LOCK:
+                if mic_stream:
+                    mic_stream.close()
+                if sys_stream:
+                    sys_stream.close()
+                if pa is not None:
                     try:
                         pa.terminate()
                     except Exception:

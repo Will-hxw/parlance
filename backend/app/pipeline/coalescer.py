@@ -9,10 +9,11 @@ from dataclasses import dataclass, field
 from app.stt.base import STTToken
 
 _STRONG_END_PUNCT = set(".?!。？！")
+_CLOSING_WRAP = set("\"'”’」』)）]】")
 _CLAUSE_PUNCT = set(".?!。？！,;，；、")
 _FILLER_ONLY_RE = re.compile(
     r"^[\s.,?!。，？！、…—\-~]+$|"
-    r"^(?:uh+|um+|er+|ah+|oh+|hm+|mm+[\-\s]?hm+|yeah|yep|okay|ok|呃+|嗯+|啊+|哦+|哎+|唉+|好+|行+|对+|是+|那个|就是|然后)[\s.,?!。，？！、…—\-~]*$",
+    r"^(?:(?:uh+|um+|er+|ah+|oh+|hm+|mm+[\-\s]?hm+|呃+|嗯+|啊+|哦+|哎+|唉+|那个|就是|然后)(?:[\s.,?!。，？！、…—\-~]+)?)+$",
     re.IGNORECASE,
 )
 _INCOMPLETE_TAILS_EN = {
@@ -24,7 +25,8 @@ _INCOMPLETE_TAILS_ZH = ("的", "了", "但是", "因为", "所以", "而且", "�
 
 
 def _count_words_and_chars(text: str) -> tuple[int, int]:
-    en_words = len(re.findall(r"[A-Za-z0-9_'\-]+", text))
+    # Exclude standalone numbers so "第 1、2、3 步 OK" is not misclassified as English
+    en_words = len(re.findall(r"[A-Za-z]+(?:['\-][A-Za-z]+)*", text))
     zh_chars = len(re.findall(r"[\u4e00-\u9fff]", text))
     return en_words, zh_chars
 
@@ -44,15 +46,22 @@ def _looks_incomplete(text: str) -> bool:
     s = text.strip()
     if not s:
         return True
-    if s[-1] in _STRONG_END_PUNCT:
+    trimmed = s
+    while trimmed and trimmed[-1] in _CLOSING_WRAP:
+        trimmed = trimmed[:-1].rstrip()
+    if trimmed and trimmed[-1] in _STRONG_END_PUNCT:
         return False
     # Check English trailing conjunction/preposition
-    words = re.findall(r"[A-Za-z']+", s.lower())
+    words = re.findall(r"[A-Za-z']+", trimmed.lower())
     if words and words[-1] in _INCOMPLETE_TAILS_EN:
         return True
     for tail in _INCOMPLETE_TAILS_ZH:
-        if s.endswith(tail):
+        if trimmed.endswith(tail):
             return True
+    # Substantially complete unpunctuated clause -> treat as complete enough for normal pause flush
+    en_w, zh_c = _count_words_and_chars(trimmed)
+    if en_w >= 6 or zh_c >= 10:
+        return False
     return True
 
 
@@ -179,16 +188,21 @@ class UtteranceCoalescer:
         interim_trans_is_subword = False
 
         for tk in tokens:
-            if channel == "mic" and self.map_mic_single_speaker and tk.speaker in ("", "1", "mic_local"):
+            raw_spk = (tk.speaker or "").strip()
+            if channel == "mic" and self.map_mic_single_speaker and raw_spk in ("", "1", "mic_local"):
                 spk = "mic_local"
             else:
-                spk = tk.speaker or "1"
+                spk = raw_spk or "1"
 
             if tk.is_translation:
-                saw_translation = True
-                # Ignore stale translation tokens belonging to a previously popped speaker
-                if slot.speaker_label and spk != slot.speaker_label:
+                # Hard gate: drop late-arriving orphan translation tokens when no original text is active in slot
+                # so prior sentence's trailing translation NEVER leaks into the start of the next utterance!
+                if not slot.final_text and not slot.draft_text:
                     continue
+                # Only reject speaker mismatch when the translation token explicitly carries a speaker ID
+                if raw_spk and slot.speaker_label and spk != slot.speaker_label:
+                    continue
+                saw_translation = True
                 if tk.is_final:
                     slot.final_translation = _join_tokens(
                         slot.final_translation, tk.text, is_subword=tk.is_subword
@@ -215,15 +229,20 @@ class UtteranceCoalescer:
                     slot.speaker_label = spk
                     slot.language_hint = tk.language or "en"
                     slot.start_ms = tk.start_ms
+                    slot.final_translation = ""
+                    slot.draft_translation = ""
+                elif slot.start_ms < 0 and tk.start_ms >= 0:
+                    slot.start_ms = tk.start_ms
                 slot.final_text = _join_tokens(slot.final_text, tk.text, is_subword=tk.is_subword)
-                slot.end_ms = max(slot.end_ms, tk.end_ms)
+                if tk.end_ms >= 0:
+                    slot.end_ms = max(slot.end_ms, tk.end_ms)
                 slot.last_activity_mono = now
                 slot.endpoint_seen = False
 
                 # Rule 3: Soft ceiling -> flush cleanly at next punctuation boundary so sentences
                 # are never sliced mid-word; hard ceiling (max_duration + 6s) as absolute safety net.
                 en_w, zh_c = _count_words_and_chars(slot.final_text)
-                dur_sec = max(0.0, (slot.end_ms - slot.start_ms) / 1000.0)
+                dur_sec = max(0.0, (slot.end_ms - max(0, slot.start_ms)) / 1000.0)
                 soft_hit = (
                     en_w >= max(45, int(self.max_words * 0.65))
                     or zh_c >= max(85, int(self.max_chars * 0.60))
@@ -239,6 +258,9 @@ class UtteranceCoalescer:
                     if popped:
                         flushed.append(popped)
             else:
+                # Do not mix a different speaker's interim draft into the previous speaker's finalized bubble
+                if slot.final_text and slot.speaker_label and spk != slot.speaker_label and not _is_punct_or_space(tk.text):
+                    continue
                 interim_parts.append(tk.text)
                 if tk.is_subword:
                     interim_is_subword = True
@@ -295,9 +317,15 @@ class UtteranceCoalescer:
         now = now_mono if now_mono is not None else time.monotonic()
         flushed: list[CoalescedUtterance] = []
         for ch, slot in self._slots.items():
-            if not slot.final_text:
-                continue
             idle = now - slot.last_activity_mono
+            if not slot.final_text:
+                # Clear stale interim-only ghosts that never finalized after 4.5s of silence
+                if slot.draft_text and idle >= 4.5:
+                    slot.draft_text = ""
+                    slot.draft_translation = ""
+                    slot.speaker_label = ""
+                    slot.start_ms = 0
+                continue
             threshold = (
                 self.incomplete_pause_sec
                 if _looks_incomplete(slot.final_text)
@@ -312,12 +340,13 @@ class UtteranceCoalescer:
         return flushed
 
     def flush_all(self) -> list[CoalescedUtterance]:
-        """Force-flush all buffered channels (on pause/stop/manual button)."""
+        """Force-flush all buffered channels (on pause/stop/manual button), preserving trailing draft."""
         flushed: list[CoalescedUtterance] = []
         for ch, slot in self._slots.items():
-            # Include any remaining draft text if stopping
-            if not slot.final_text and slot.draft_text:
-                slot.final_text = slot.draft_text
+            if slot.draft_text:
+                slot.final_text = _join_tokens(
+                    slot.final_text, slot.draft_text, is_subword=slot.draft_is_subword
+                )
                 slot.draft_text = ""
             if slot.final_text:
                 popped = self._pop_slot(ch, slot)
@@ -333,8 +362,8 @@ class UtteranceCoalescer:
         lang = _detect_dominant_language(text, slot.language_hint)
         default_spk = "mic_local" if (channel == "mic" and self.map_mic_single_speaker) else "1"
         speaker_label = slot.speaker_label or default_spk
-        start_ms = slot.start_ms
-        end_ms = max(slot.end_ms, slot.start_ms + 500)
+        start_ms = max(0, slot.start_ms)
+        end_ms = max(slot.end_ms, start_ms + 500)
 
         slot.final_text = ""
         slot.draft_text = ""

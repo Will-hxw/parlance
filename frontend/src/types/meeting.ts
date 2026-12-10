@@ -91,6 +91,7 @@ export interface AdvisorTopicSection {
   start_ms?: number;
   tldr: string;
   logic_points?: string[];
+  questions?: AdvisorQuestion[];
   subtext_and_risks?: string[];
 }
 
@@ -98,7 +99,7 @@ export interface AdvisorQuestion {
   kind?: 'unclear' | 'risk' | 'contradiction' | 'followup';
   angle_zh: string;
   ask_zh?: string;
-  speakable_en: string;
+  speakable_en?: string;
 }
 
 export interface AdvisorCard {
@@ -150,6 +151,8 @@ export interface LiveDigest {
   key_points: DigestStagePoint[];
   is_memory_tree?: boolean;
   anchors?: string[];
+  refresh_status?: 'updated' | 'noise_filtered' | 'unchanged';
+  filtered_noise_note?: string;
   consensus: string[];
   open_questions: string[];
   action_items: { owner: string; task: string; deadline: string }[];

@@ -140,37 +140,54 @@ def parse_docx_bytes(raw_bytes: bytes) -> list[tuple[str, str]]:
     return sections or [("正文", "")]
 
 
+def _extract_pdf_sync(
+    raw_bytes: bytes, max_ocr_pages: int = 8
+) -> tuple[list[tuple[str, str]], list[tuple[int, str]]]:
+    """Run blocking PyMuPDF text extraction and scanned-page rasterization off the event loop."""
+    import fitz  # PyMuPDF
+
+    pages: list[tuple[str, str]] = []
+    ocr_targets: list[tuple[int, str]] = []
+    with fitz.open(stream=raw_bytes, filetype="pdf") as pdf:
+        for i, page in enumerate(pdf, start=1):
+            label = f"P.{i}"
+            txt = page.get_text("text").strip()
+            pages.append((label, txt))
+            if len(txt) < 30 and len(ocr_targets) < max_ocr_pages:
+                try:
+                    pix = page.get_pixmap(dpi=150)
+                    b64 = base64.b64encode(pix.tobytes("jpeg")).decode("ascii")
+                    ocr_targets.append((i - 1, f"data:image/jpeg;base64,{b64}"))
+                except Exception as exc:
+                    logger.warning("PDF page %d rasterize failed: %s", i, exc)
+    return pages, ocr_targets
+
+
 async def parse_pdf_bytes(
     raw_bytes: bytes,
     llm_router: LLMRouter | None = None,
     max_ocr_pages: int = 8,
 ) -> list[tuple[str, str]]:
-    import fitz  # PyMuPDF
+    pages, ocr_targets = await asyncio.to_thread(_extract_pdf_sync, raw_bytes, max_ocr_pages)
+    if ocr_targets and llm_router and llm_router.get_slot("llm_vision").api_key.strip():
+        sem = asyncio.Semaphore(3)
 
-    pages: list[tuple[str, str]] = []
-    ocr_count = 0
-    with fitz.open(stream=raw_bytes, filetype="pdf") as pdf:
-        for i, page in enumerate(pdf, start=1):
-            label = f"P.{i}"
-            txt = page.get_text("text").strip()
-            # If scanned page or pure slide image, optionally run vision model
-            if len(txt) < 30 and llm_router and llm_router.get_slot("llm_vision").api_key.strip() and ocr_count < max_ocr_pages:
+        async def _ocr_one(idx: int, uri: str) -> None:
+            async with sem:
                 try:
-                    pix = page.get_pixmap(dpi=150)
-                    b64 = base64.b64encode(pix.tobytes("jpeg")).decode("ascii")
                     ocr_txt = await analyze_image_with_vision(
                         llm_router,
-                        f"data:image/jpeg;base64,{b64}",
-                        hint=f"这是 PDF 文档第 {i} 页（可能是扫描件或 PPT 图表）。",
+                        uri,
+                        hint=f"这是 PDF 文档第 {idx + 1} 页（可能是扫描件或 PPT 图表）。",
                     )
                     if ocr_txt:
-                        txt = f"{txt}\n[图像解析]\n{ocr_txt}".strip()
-                    ocr_count += 1
+                        lbl, old_txt = pages[idx]
+                        pages[idx] = (lbl, f"{old_txt}\n[图像解析]\n{ocr_txt}".strip())
                 except Exception as exc:
-                    logger.warning("PDF page %d vision fallback failed: %s", i, exc)
-            if txt:
-                pages.append((label, txt))
-    return pages
+                    logger.warning("PDF page %d vision fallback failed: %s", idx + 1, exc)
+
+        await asyncio.gather(*(_ocr_one(idx, uri) for idx, uri in ocr_targets))
+    return [(lbl, txt) for lbl, txt in pages if txt.strip()]
 
 
 async def analyze_image_with_vision(
@@ -213,19 +230,20 @@ async def summarize_uploaded_doc_silently(
     """
     Silently reorganize and faithfully transcribe an uploaded background document into
     detailed, lossless structured notes for permanent L1 inclusion (hidden from user UI).
+    Supports large documents (>32K chars) via segmented transcription without silently dropping halves.
     """
     clean = (raw_text or "").strip()
     if not clean:
         return ""
     if not llm_router:
-        return clean[:4000]
+        return clean[:8000]
     slot_name = (
         "llm_refine"
         if llm_router.get_slot("llm_refine").api_key.strip()
         else ("llm_advisor" if llm_router.get_slot("llm_advisor").api_key.strip() else None)
     )
     if not slot_name:
-        return clean[:4000]
+        return clean[:8000]
 
     prompt = (
         f"请对这份会议背景文档《{filename}》做一次**详细、忠实、无信息遗漏的 AI 整理转写**，供后续实时翻译、脉络、参谋与对话作为底层 L1 记忆使用。\n"
@@ -233,26 +251,53 @@ async def summarize_uploaded_doc_silently(
         "【硬要求】\n"
         "1. 清除 PDF/Word 解析产生的断行错位、页眉页脚、目录页码与排版乱码，按原文档逻辑章节整理清楚。\n"
         "2. **完整保留每一个实质信息**：所有具体数字、实验指标、价格预算、时间节点、架构设计、公式/算法细节、表格核心数据、边界条件、假设前提与风险说明，绝不笼统概括丢细节。\n"
-        "3. 所有英文专有名词、产品名、缩写、人名、机构名必须原样保留（必要时括注中文释义）。\n"
+        "3. 所有英文专有名词、产品名、缩写、人名、机构名必须原样保留（必要时括注中文释义），并尽量保留原文档页码标注（如 P.3）。\n"
         "4. 直接输出干净的结构化正文（中文为主、专词保留英文），不要客套话、不要加“以下是整理结果”之类的开场白。"
     )
+    # Split very large docs (up to ~90K chars) into up to 3 chunks so later chapters are preserved
+    seg_size = 30000
+    segments = [clean[i : i + seg_size] for i in range(0, min(len(clean), seg_size * 3), seg_size)]
     try:
-        resp = await llm_router.complete(
-            slot_name,
-            [
-                {"role": "system", "content": prompt},
-                {"role": "user", "content": clean[:36000]},
-            ],
-            temperature=0.1,
-            max_tokens=4096,
-            reasoning_effort="disabled",
-            retries=1,
+        if len(segments) == 1:
+            resp = await llm_router.complete(
+                slot_name,
+                [
+                    {"role": "system", "content": prompt},
+                    {"role": "user", "content": segments[0]},
+                ],
+                temperature=0.1,
+                max_tokens=16384,
+                reasoning_effort="disabled",
+                retries=1,
+            )
+            organized = (resp.content or "").strip()
+            return organized if organized else clean[:8000]
+
+        async def _transcribe_seg(seg_idx: int, seg_txt: str) -> str:
+            r = await llm_router.complete(
+                slot_name,
+                [
+                    {"role": "system", "content": prompt},
+                    {
+                        "role": "user",
+                        "content": f"（文档第 {seg_idx}/{len(segments)} 部分）\n{seg_txt}",
+                    },
+                ],
+                temperature=0.1,
+                max_tokens=12288,
+                reasoning_effort="disabled",
+                retries=1,
+            )
+            return (r.content or "").strip()
+
+        parts = await asyncio.gather(
+            *(_transcribe_seg(idx + 1, seg) for idx, seg in enumerate(segments))
         )
-        organized = (resp.content or "").strip()
-        return organized if organized else clean[:4000]
+        merged = "\n\n".join(p for p in parts if p)
+        return merged if merged else clean[:8000]
     except Exception as exc:
         logger.warning("Silent doc organization failed for %s: %s", filename, exc)
-        return clean[:4000]
+        return clean[:8000]
 
 
 async def ingest_uploaded_file(
@@ -264,8 +309,8 @@ async def ingest_uploaded_file(
     ext = Path(filename).suffix.lower()
     clean_base_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", Path(filename).name)[:120] or f"file{ext}"
     if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"):
-        if len(raw_bytes) > 15 * 1024 * 1024:
-            raise ValueError("图片体积超过 15MB 限制")
+        if len(raw_bytes) > MAX_IMAGE_BYTES:
+            raise ValueError("图片体积超过 10MB 限制，请压缩后再上传")
         main_path, thumb_path, data_uri = await asyncio.to_thread(
             save_and_resize_image, raw_bytes, meeting_id, clean_base_name
         )

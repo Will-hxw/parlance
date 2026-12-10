@@ -97,6 +97,8 @@ export const HistorySidebar: React.FC = () => {
       <div className="no-scrollbar flex-1 space-y-1 overflow-y-auto px-2.5 pb-3">
         {meetings.map((m) => {
           const active = m.id === activeMeetingId;
+          const isRec = m.status === 'recording';
+          const isPau = m.status === 'paused';
           return (
             <div
               key={m.id}
@@ -107,17 +109,27 @@ export const HistorySidebar: React.FC = () => {
               }}
             >
               <div className="flex items-center justify-between gap-1.5">
-                <p
-                  className="line-clamp-1 text-[13px] font-medium"
-                  style={{ color: active ? 'var(--selected-ink)' : 'var(--ink-primary)' }}
-                >
-                  {m.title}
-                </p>
+                <div className="flex min-w-0 items-center gap-1.5">
+                  {isRec && (
+                    <span
+                      className="recording-dot h-2 w-2 shrink-0 rounded-full"
+                      style={{ background: 'var(--wrong-badge)' }}
+                      title="正在录音"
+                    />
+                  )}
+                  <p
+                    title={m.title}
+                    className="line-clamp-1 text-[13px] font-medium"
+                    style={{ color: active ? 'var(--selected-ink)' : 'var(--ink-primary)' }}
+                  >
+                    {m.title}
+                  </p>
+                </div>
                 <button
-                  disabled={deletingId === m.id}
+                  disabled={Boolean(deletingId)}
                   onClick={(e) => handleDelete(e, m.id, m.title)}
                   title="删除"
-                  className="opacity-0 transition group-hover:opacity-100 focus-visible:opacity-100"
+                  className="shrink-0 opacity-0 transition group-hover:opacity-100 focus-visible:opacity-100"
                   style={{ color: 'var(--ink-muted)' }}
                 >
                   <Trash2 size={12} />
@@ -129,6 +141,12 @@ export const HistorySidebar: React.FC = () => {
               >
                 <span>{formatLocalDateTime(m.created_at)}</span>
                 <span>{formatDuration(m.duration_sec || 0)}</span>
+                {isRec && (
+                  <span style={{ color: 'var(--wrong-ink)' }}>录音中</span>
+                )}
+                {isPau && (
+                  <span style={{ color: 'var(--missed-ink)' }}>暂停</span>
+                )}
               </div>
             </div>
           );

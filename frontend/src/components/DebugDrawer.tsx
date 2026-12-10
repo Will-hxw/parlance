@@ -40,11 +40,14 @@ export const DebugDrawer: React.FC = () => {
     if (!window.confirm('确认彻底退出 Parlance 后台服务？')) return;
     setShuttingDown(true);
     try {
-      const res = await fetch('/api/system/shutdown', { method: 'POST' });
+      const res = await fetch('/api/system/shutdown', {
+        method: 'POST',
+        headers: { 'X-Parlance-Control': '1' },
+      });
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
-      pushToast('info', '服务已停止，可以关闭窗口');
+      pushToast('info', '服务已安全停止，现在可以关闭此窗口');
       window.setTimeout(() => window.close(), 350);
     } catch (err) {
       setShuttingDown(false);

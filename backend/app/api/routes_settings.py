@@ -7,7 +7,7 @@ import os
 from typing import Any, Literal
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, ValidationError
 
 from app.config import (
@@ -29,10 +29,12 @@ router = APIRouter(prefix="/api", tags=["settings"])
 class TestLLMReq(BaseModel):
     slot_name: Literal["llm_refine", "llm_advisor", "llm_vision", "llm_audio"]
     override: dict[str, Any] | None = None
+    proxy_url: str | None = None
 
 
 class TestSTTReq(BaseModel):
     override: dict[str, Any] | None = None
+    proxy_url: str | None = None
 
 
 @router.get("/settings")
@@ -88,7 +90,9 @@ async def api_test_llm(req: TestLLMReq):
             slot_override = LLMSlotConfig.model_validate(merged)
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=f"槽位参数无效：{exc}")
-    return await c.session_mgr.llm_router.test_slot(req.slot_name, slot_override=slot_override)
+    return await c.session_mgr.llm_router.test_slot(
+        req.slot_name, slot_override=slot_override, proxy_override=req.proxy_url
+    )
 
 
 @router.post("/settings/test-stt")
@@ -98,7 +102,9 @@ async def api_test_stt(req: TestSTTReq):
     if req.override:
         merged = {**base, **{k: v for k, v in req.override.items() if k != "has_api_key"}}
         if isinstance(merged.get("api_key"), str) and is_masked_placeholder(merged["api_key"]):
-            if _same_host(merged.get("ws_url_override", ""), base.get("ws_url_override", "")):
+            same_provider = (merged.get("provider") or base.get("provider")) == base.get("provider")
+            same_host = _same_host(merged.get("ws_url_override", ""), base.get("ws_url_override", ""))
+            if same_provider and same_host:
                 merged["api_key"] = base.get("api_key", "")
             else:
                 merged["api_key"] = ""
@@ -109,11 +115,12 @@ async def api_test_stt(req: TestSTTReq):
     if provider == "mock":
         return {"ok": True, "latency_ms": 1, "message": "内置模拟彩排源就绪（零费用本地运行）"}
 
+    effective_proxy = req.proxy_url if req.proxy_url is not None else c.settings_mgr.current.proxy_url
     cfg = STTSessionConfig(
         api_key=merged.get("api_key", ""),
         model=merged.get("rt_model", "stt-rt-v6"),
         ws_url_override=merged.get("ws_url_override", ""),
-        proxy_url=c.settings_mgr.current.proxy_url,
+        proxy_url=effective_proxy,
     )
     if provider == "assemblyai":
         return await test_assemblyai_connection(cfg)
@@ -134,8 +141,10 @@ def api_clear_debug_logs():
 
 
 @router.post("/system/shutdown")
-async def api_shutdown_system():
+async def api_shutdown_system(x_parlance_control: str | None = Header(default=None)):
     """Gracefully stop active recordings, flush SQLite/WAV, and terminate the local backend process."""
+    if x_parlance_control != "1":
+        raise HTTPException(status_code=403, detail="缺少本地控制校验头")
     c = get_container()
 
     async def _delayed_exit():

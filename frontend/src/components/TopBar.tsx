@@ -77,6 +77,7 @@ LiveAudioMeters.displayName = 'LiveAudioMeters';
 export const TopBar: React.FC = () => {
   const {
     meeting,
+    meetings,
     settings,
     audioDevices,
     sttStatus,
@@ -91,6 +92,8 @@ export const TopBar: React.FC = () => {
     toggleChatColumn,
     toggleContextDrawer,
     toggleSettings,
+    selectMeeting,
+    refreshMeetings,
     setMeeting,
     setSettings,
     refreshAudioDevices,
@@ -98,6 +101,7 @@ export const TopBar: React.FC = () => {
   } = useMeetingStore(
     useShallow((s) => ({
       meeting: s.meeting,
+      meetings: s.meetings,
       settings: s.settings,
       audioDevices: s.audioDevices,
       sttStatus: s.sttStatus,
@@ -112,6 +116,8 @@ export const TopBar: React.FC = () => {
       toggleChatColumn: s.toggleChatColumn,
       toggleContextDrawer: s.toggleContextDrawer,
       toggleSettings: s.toggleSettings,
+      selectMeeting: s.selectMeeting,
+      refreshMeetings: s.refreshMeetings,
       setMeeting: s.setMeeting,
       setSettings: s.setSettings,
       refreshAudioDevices: s.refreshAudioDevices,
@@ -120,6 +126,7 @@ export const TopBar: React.FC = () => {
   );
 
   const [editingTitle, setEditingTitle] = useState(false);
+  const [editingMeetingId, setEditingMeetingId] = useState<string | null>(null);
   const [titleDraft, setTitleDraft] = useState('');
   const [showAudioPopover, setShowAudioPopover] = useState(false);
   const [refreshingDevices, setRefreshingDevices] = useState(false);
@@ -132,6 +139,9 @@ export const TopBar: React.FC = () => {
   const popRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    setEditingTitle(false);
+    setEditingMeetingId(null);
+    setShowAudioPopover(false);
     if (meeting) {
       setAudioMode(meeting.audio_mode || 'dual');
       setEchoGuard(Boolean(meeting.echo_guard_enabled));
@@ -179,6 +189,7 @@ export const TopBar: React.FC = () => {
   const isRecording = meeting.status === 'recording';
   const isPaused = meeting.status === 'paused';
   const audioLocked = isRecording || isPaused;
+  const otherRecording = meetings.find((m) => m.id !== meeting.id && m.status === 'recording') || null;
 
   const handleRefreshDevices = async () => {
     if (refreshingDevices) return;
@@ -193,11 +204,14 @@ export const TopBar: React.FC = () => {
   };
 
   const commitTitle = async () => {
+    const targetId = editingMeetingId;
     setEditingTitle(false);
+    setEditingMeetingId(null);
+    if (!targetId || targetId !== meeting.id) return;
     const trimmed = titleDraft.trim();
     if (!trimmed || trimmed === meeting.title) return;
     try {
-      const res = await api.updateMeeting(meeting.id, { title: trimmed });
+      const res = await api.updateMeeting(targetId, { title: trimmed });
       setMeeting(res.meeting);
     } catch (err) {
       pushToast('error', (err as Error).message);
@@ -205,6 +219,12 @@ export const TopBar: React.FC = () => {
   };
 
   const handleStart = async () => {
+    if (otherRecording) {
+      const ok = window.confirm(
+        `会议「${otherRecording.title}」正在后台录音中，开启本场录音将自动停止它，确认继续？`
+      );
+      if (!ok) return;
+    }
     setBusyRecord(true);
     try {
       const res = await api.startRecording(meeting.id, {
@@ -214,6 +234,9 @@ export const TopBar: React.FC = () => {
         echo_guard_enabled: echoGuard,
       });
       setMeeting(res.meeting);
+      if (otherRecording) {
+        await refreshMeetings().catch(() => {});
+      }
     } catch (err) {
       pushToast('error', (err as Error).message);
     } finally {
@@ -329,12 +352,25 @@ export const TopBar: React.FC = () => {
           <button
             onClick={() => {
               setTitleDraft(meeting.title);
+              setEditingMeetingId(meeting.id);
               setEditingTitle(true);
             }}
+            title={meeting.title}
             className="tactile min-w-0 max-w-[220px] truncate rounded-[10px] bg-transparent px-2 py-1.5 text-left text-[14px] font-semibold hover:bg-[var(--surface)]"
             style={{ color: 'var(--ink-primary)' }}
           >
             {meeting.title}
+          </button>
+        )}
+        {otherRecording && (
+          <button
+            onClick={() => selectMeeting(otherRecording.id)}
+            title={`「${otherRecording.title}」正在后台录音，点击快速切回`}
+            className="tactile inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[9px] px-2 text-[11.5px] font-medium"
+            style={{ background: 'var(--wrong-fill)', color: 'var(--wrong-ink)' }}
+          >
+            <span className="recording-dot h-1.5 w-1.5 rounded-full" style={{ background: 'var(--wrong-badge)' }} />
+            <span>后台录音中 · 返回</span>
           </button>
         )}
       </div>
@@ -502,17 +538,27 @@ export const TopBar: React.FC = () => {
           )}
         </div>
 
-        {/* Minimal Audio Meter (isolated 15fps subscription) */}
+        {/* Minimal Audio Meter + always-visible WS/STT status dot */}
         <div
-          className="hidden h-9 shrink-0 items-center gap-2.5 rounded-[12px] px-2.5 lg:flex"
+          className="flex h-9 shrink-0 items-center gap-2 rounded-[12px] px-2.5"
           style={{ background: 'var(--surface)' }}
+          title={sttDetail || statusTitle}
         >
-          <LiveAudioMeters audioMode={audioMode} isRecording={isRecording} />
+          <div className="hidden items-center gap-2.5 lg:flex">
+            <LiveAudioMeters audioMode={audioMode} isRecording={isRecording} />
+          </div>
           <span
             className="h-2 w-2 shrink-0 rounded-full"
             style={{ background: dotColor }}
-            title={sttDetail || statusTitle}
           />
+          {(!wsConnected || sttValues.some((v) => v === 'error')) && (
+            <span
+              className="text-[11px] font-medium"
+              style={{ color: !wsConnected ? 'var(--missed-ink)' : 'var(--wrong-ink)' }}
+            >
+              {statusTitle}
+            </span>
+          )}
         </div>
       </div>
 

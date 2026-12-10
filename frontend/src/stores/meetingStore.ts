@@ -25,11 +25,13 @@ interface MeetingStoreState {
   // App-wide
   meetings: Meeting[];
   activeMeetingId: string | null;
+  switchingToId: string | null;
   settings: AppSettings | null;
   llmPresets: Record<string, unknown>[];
   sttPresets: Record<string, unknown>[];
   audioDevices: AudioDeviceList | null;
   wsConnected: boolean;
+  advisorBusyByMeeting: Record<string, boolean>;
 
   // Active meeting snapshot
   meeting: Meeting | null;
@@ -59,6 +61,7 @@ interface MeetingStoreState {
   advisorTab: 'advisor' | 'digest' | 'review';
   quotedUtteranceId: string | null;
   highlightedUtteranceId: string | null;
+  highlightNonce: number;
   toasts: ToastItem[];
 
   // Actions
@@ -68,20 +71,22 @@ interface MeetingStoreState {
   selectMeeting: (id: string) => Promise<void>;
   createAndSelectMeeting: () => Promise<Meeting>;
   deleteMeetingById: (id: string) => Promise<void>;
-  applySnapshot: (snap: MeetingSnapshot) => void;
+  applySnapshot: (snap: MeetingSnapshot, opts?: { fromStateSync?: boolean }) => void;
   handleWsEvent: (evt: Record<string, unknown>, sourceMeetingId?: string) => void;
   setWsConnected: (connected: boolean) => void;
+  setAdvisorBusy: (meetingId: string, busy: boolean) => void;
   setSettings: (settings: AppSettings) => void;
   setMeeting: (m: Meeting) => void;
   upsertSpeaker: (sp: Speaker) => void;
   upsertUtterance: (u: Utterance) => void;
-  setDocs: (docs: ContextDoc[]) => void;
-  setGlossary: (glossary: GlossaryTerm[]) => void;
+  setDocs: (docs: ContextDoc[], meetingId?: string) => void;
+  setGlossary: (glossary: GlossaryTerm[], meetingId?: string) => void;
   prependAdvisorCard: (card: AdvisorCard) => void;
   setLatestDigest: (digest: LiveDigest) => void;
   appendChatMessage: (msg: ChatMessage) => void;
   setQuotedUtteranceId: (id: string | null) => void;
   highlightUtterance: (id: string | null) => void;
+  jumpToTimeMs: (ms: number) => void;
   setAdvisorTab: (tab: 'advisor' | 'digest' | 'review') => void;
   toggleHistory: (v?: boolean) => void;
   toggleChatColumn: (v?: boolean) => void;
@@ -99,11 +104,13 @@ let _highlightTimer: number | null = null;
 export const useMeetingStore = create<MeetingStoreState>((set, get) => ({
   meetings: [],
   activeMeetingId: null,
+  switchingToId: null,
   settings: null,
   llmPresets: [],
   sttPresets: [],
   audioDevices: null,
   wsConnected: false,
+  advisorBusyByMeeting: {},
 
   meeting: null,
   speakers: [],
@@ -130,6 +137,7 @@ export const useMeetingStore = create<MeetingStoreState>((set, get) => ({
   advisorTab: 'advisor',
   quotedUtteranceId: null,
   highlightedUtteranceId: null,
+  highlightNonce: 0,
   toasts: [],
 
   initApp: async () => {
@@ -178,14 +186,21 @@ export const useMeetingStore = create<MeetingStoreState>((set, get) => ({
 
   selectMeeting: async (id: string) => {
     const seq = ++_selectSeq;
+    set({ switchingToId: id });
     if (get().activeMeetingId && get().activeMeetingId !== id) {
       // Immediately clear live drafts/meters so stale text never flashes while loading target meeting
       set({ drafts: {}, micLevel: 0, systemLevel: 0 });
     }
-    const snap = await api.getSnapshot(id);
-    if (seq !== _selectSeq) return; // stale response from an earlier click
-    window.localStorage.setItem('meeting_ai_active_id', id);
-    get().applySnapshot(snap);
+    try {
+      const snap = await api.getSnapshot(id);
+      if (seq !== _selectSeq) return; // stale response from an earlier click
+      window.localStorage.setItem('meeting_ai_active_id', id);
+      get().applySnapshot(snap);
+    } finally {
+      if (seq === _selectSeq) {
+        set({ switchingToId: null });
+      }
+    }
   },
 
   createAndSelectMeeting: async () => {
@@ -212,15 +227,19 @@ export const useMeetingStore = create<MeetingStoreState>((set, get) => ({
     }
   },
 
-  applySnapshot: (snap: MeetingSnapshot) => {
+  applySnapshot: (snap: MeetingSnapshot, opts?: { fromStateSync?: boolean }) => {
     const prevId = get().activeMeetingId;
     const switched = prevId !== snap.meeting.id;
+    const shouldClearLive =
+      switched || Boolean(opts?.fromStateSync) || snap.meeting.status !== 'recording';
+    const isRecording = snap.meeting.status === 'recording';
     set((s) => ({
       activeMeetingId: snap.meeting.id,
       meeting: snap.meeting,
+      meetings: s.meetings.map((x) => (x.id === snap.meeting.id ? { ...x, ...snap.meeting } : x)),
       speakers: snap.speakers,
       utterances: snap.utterances,
-      drafts: switched ? {} : s.drafts,
+      drafts: shouldClearLive ? {} : s.drafts,
       docs: snap.docs,
       glossary: snap.glossary,
       advisorCards: snap.advisor_cards,
@@ -228,6 +247,14 @@ export const useMeetingStore = create<MeetingStoreState>((set, get) => ({
       chatMessages: snap.chat_messages,
       recordingSec: snap.meeting.duration_sec || 0,
       quotedUtteranceId: switched ? null : s.quotedUtteranceId,
+      ...(!isRecording
+        ? {
+            micLevel: 0,
+            systemLevel: 0,
+            sttStatus: {},
+            sttDetail: '',
+          }
+        : {}),
       ...(switched
         ? {
             micLevel: 0,
@@ -242,11 +269,18 @@ export const useMeetingStore = create<MeetingStoreState>((set, get) => ({
   },
 
   handleWsEvent: (evt: Record<string, unknown>, sourceMeetingId?: string) => {
-    const activeId = get().activeMeetingId;
+    const { activeMeetingId: activeId, switchingToId } = get();
+    // Drop stale WS events from previous meeting while switching to another meeting
+    if (switchingToId && sourceMeetingId && sourceMeetingId !== switchingToId) {
+      return;
+    }
     if (sourceMeetingId && activeId && sourceMeetingId !== activeId) {
       return;
     }
     const payloadMeetingId = typeof evt.meeting_id === 'string' ? evt.meeting_id : '';
+    if (switchingToId && payloadMeetingId && payloadMeetingId !== switchingToId) {
+      return;
+    }
     if (payloadMeetingId && activeId && payloadMeetingId !== activeId) {
       return;
     }
@@ -256,7 +290,7 @@ export const useMeetingStore = create<MeetingStoreState>((set, get) => ({
         if (evt.snapshot) {
           const snap = evt.snapshot as MeetingSnapshot;
           if (!activeId || snap.meeting?.id === activeId) {
-            get().applySnapshot(snap);
+            get().applySnapshot(snap, { fromStateSync: true });
           }
         }
         break;
@@ -361,6 +395,10 @@ export const useMeetingStore = create<MeetingStoreState>((set, get) => ({
   },
 
   setWsConnected: (wsConnected) => set({ wsConnected }),
+  setAdvisorBusy: (meetingId, busy) =>
+    set((s) => ({
+      advisorBusyByMeeting: { ...s.advisorBusyByMeeting, [meetingId]: busy },
+    })),
   setSettings: (settings) => {
     document.documentElement.setAttribute('data-theme', settings.theme || 'paper');
     set({ settings });
@@ -395,8 +433,16 @@ export const useMeetingStore = create<MeetingStoreState>((set, get) => ({
       return { utterances: next };
     }),
 
-  setDocs: (docs) => set({ docs }),
-  setGlossary: (glossary) => set({ glossary }),
+  setDocs: (docs, meetingId) =>
+    set((s) => {
+      if (meetingId && s.activeMeetingId && meetingId !== s.activeMeetingId) return s;
+      return { docs };
+    }),
+  setGlossary: (glossary, meetingId) =>
+    set((s) => {
+      if (meetingId && s.activeMeetingId && meetingId !== s.activeMeetingId) return s;
+      return { glossary };
+    }),
   prependAdvisorCard: (card) =>
     set((s) => {
       if (s.activeMeetingId && card.meeting_id && card.meeting_id !== s.activeMeetingId) return s;
@@ -430,15 +476,45 @@ export const useMeetingStore = create<MeetingStoreState>((set, get) => ({
       clearTimeout(_highlightTimer);
       _highlightTimer = null;
     }
-    set({ highlightedUtteranceId: id });
+    set((s) => ({ highlightedUtteranceId: id, highlightNonce: s.highlightNonce + 1 }));
     if (id) {
       _highlightTimer = window.setTimeout(() => {
         _highlightTimer = null;
         if (get().highlightedUtteranceId === id) {
           set({ highlightedUtteranceId: null });
         }
-      }, 2400);
+      }, 2600);
     }
+  },
+  jumpToTimeMs: (ms: number) => {
+    const list = get().utterances;
+    if (!list.length) return;
+    const targetSec = Math.max(0, Math.floor(ms / 1000));
+    // 1) Prefer exact second match on start_ms (prevents 1s truncation jumping to end of prior utterance)
+    const exact = list.find((u) => Math.floor(u.start_ms / 1000) === targetSec);
+    if (exact) {
+      get().highlightUtterance(exact.id);
+      return;
+    }
+    // 2) Next prefer utterance whose span strictly contains ms
+    const inside = list.find(
+      (u) => ms >= u.start_ms && ms <= Math.max(u.end_ms, u.start_ms + 1200)
+    );
+    if (inside) {
+      get().highlightUtterance(inside.id);
+      return;
+    }
+    // 3) Fallback to nearest start_ms
+    let best = list[0];
+    let bestDist = Infinity;
+    for (const u of list) {
+      const dist = Math.abs(u.start_ms - ms);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = u;
+      }
+    }
+    if (best) get().highlightUtterance(best.id);
   },
   setAdvisorTab: (advisorTab) => set({ advisorTab }),
   toggleHistory: (v) => set((s) => ({ showHistory: v ?? !s.showHistory })),

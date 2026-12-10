@@ -13,6 +13,8 @@ from pydantic import BaseModel
 
 from app.config import UPLOADS_DIR
 from app.context.parser import (
+    MAX_DOC_BYTES,
+    MAX_IMAGE_BYTES,
     analyze_image_with_vision,
     chunk_text_with_overlap,
     ingest_uploaded_file,
@@ -54,12 +56,38 @@ class ApplyExtractedContextReq(BaseModel):
     glossary: list[dict] = []
 
 
+class ImportContextGlossaryItem(BaseModel):
+    source_term: str
+    target_term: str = ""
+    note: str = ""
+    enabled: bool = True
+
+
+class ImportContextJsonReq(BaseModel):
+    title: str | None = None
+    topic: str | None = None
+    domain: str | None = None
+    goal: str | None = None
+    user_stance: str | None = None
+    background_summary: str | None = None
+    glossary: list[ImportContextGlossaryItem] = []
+
+
 @router.post("/meetings/{meeting_id}/docs/upload")
 async def api_upload_doc(meeting_id: str, file: UploadFile = File(...)):
     c = get_container()
     if not c.repo.get_meeting(meeting_id):
         raise HTTPException(status_code=404, detail="会议不存在")
-    raw = await file.read()
+    # Stream read with strict 30MB cap so huge files cannot OOM the process
+    buf = bytearray()
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > MAX_DOC_BYTES:
+            raise HTTPException(status_code=400, detail="文档体积超过 30MB 限制")
+    raw = bytes(buf)
     filename = file.filename or "document.txt"
     try:
         parsed = await ingest_uploaded_file(
@@ -97,8 +125,8 @@ async def api_paste_image(meeting_id: str, req: PasteImageReq):
     raw_b64 = req.data_uri.split(";base64,", 1)[-1]
     try:
         raw_bytes = base64.b64decode(raw_b64)
-        if len(raw_bytes) > 15 * 1024 * 1024:
-            raise ValueError("单张图片大小不能超过 15MB")
+        if len(raw_bytes) > MAX_IMAGE_BYTES:
+            raise ValueError("单张图片大小不能超过 10MB")
         main_path, thumb_path, data_uri = await asyncio.to_thread(
             save_and_resize_image, raw_bytes, meeting_id, req.filename
         )
@@ -107,9 +135,16 @@ async def api_paste_image(meeting_id: str, req: PasteImageReq):
 
     doc = None
     if req.add_to_context:
-        parsed_text = await analyze_image_with_vision(
-            c.session_mgr.llm_router, data_uri, hint=f"会中粘贴的 PPT/截图：{req.filename}"
-        )
+        parse_status = "ready"
+        err_msg = ""
+        try:
+            parsed_text = await analyze_image_with_vision(
+                c.session_mgr.llm_router, data_uri, hint=f"会中粘贴的 PPT/截图：{req.filename}"
+            )
+        except Exception as exc:
+            parsed_text = ""
+            parse_status = "failed"
+            err_msg = f"视觉解析失败：{str(exc)[:180]}"
         doc = c.repo.create_context_doc(
             meeting_id=meeting_id,
             filename=req.filename,
@@ -118,11 +153,13 @@ async def api_paste_image(meeting_id: str, req: PasteImageReq):
             thumb_path=str(thumb_path),
             file_size_bytes=len(raw_bytes),
             raw_text=parsed_text,
-            ai_summary=parsed_text[:400],
-            parse_status="ready",
+            ai_summary=parsed_text,
+            parse_status=parse_status,
+            error_message=err_msg,
         )
-        chunks = chunk_text_with_overlap([(f"截屏:{req.filename}", parsed_text)])
-        c.repo.replace_doc_chunks(meeting_id, doc["id"], chunks)
+        if parsed_text:
+            chunks = chunk_text_with_overlap([(f"截屏:{req.filename}", parsed_text)])
+            c.repo.replace_doc_chunks(meeting_id, doc["id"], chunks)
 
     rel_main = main_path.relative_to(UPLOADS_DIR).as_posix()
     rel_thumb = thumb_path.relative_to(UPLOADS_DIR).as_posix()
@@ -174,8 +211,9 @@ async def api_extract_context(meeting_id: str):
     if not docs:
         raise HTTPException(status_code=400, detail="请先上传至少一份会议文档或图片")
 
+    per_doc_budget = max(1200, 28000 // max(1, len(docs)))
     combined = "\n\n".join(
-        f"=== 文档：《{d['filename']}》 ===\n{(d.get('raw_text') or '')[:8000]}"
+        f"=== 文档：《{d['filename']}》 ===\n{((d.get('ai_summary') or d.get('raw_text') or '').strip())[:per_doc_budget]}"
         for d in docs
     )
     slot = c.session_mgr.llm_router.get_slot("llm_advisor")
@@ -231,6 +269,48 @@ async def api_apply_extracted_context(meeting_id: str, req: ApplyExtractedContex
     if m:
         await c.session_mgr.broadcast(meeting_id, {"type": "meeting_updated", "meeting": m})
     return {"meeting": m, "glossary": c.repo.list_glossary(meeting_id)}
+
+
+@router.post("/meetings/{meeting_id}/context/import-json")
+async def api_import_context_json(meeting_id: str, req: ImportContextJsonReq):
+    """Atomic lossless import of meeting metadata + structured glossary JSON (no lossy delimiter splitting)."""
+    c = get_container()
+    if not c.repo.get_meeting(meeting_id):
+        raise HTTPException(status_code=404, detail="会议不存在")
+
+    update_fields: dict[str, str] = {}
+    for k in ("title", "topic", "domain", "goal", "user_stance", "background_summary"):
+        val = getattr(req, k)
+        if val is not None:
+            cleaned = val.strip()
+            if k == "title" and not cleaned:
+                continue
+            update_fields[k] = cleaned
+
+    added_count = 0
+    with c.db.transaction():
+        m = c.repo.update_meeting(meeting_id, **update_fields) if update_fields else c.repo.get_meeting(meeting_id)
+        for item in req.glossary:
+            src = item.source_term.strip()
+            if not src:
+                continue
+            c.repo.add_glossary_term(
+                meeting_id,
+                source_term=src,
+                target_term=item.target_term.strip(),
+                note=item.note.strip(),
+                source="manual",
+                enabled=item.enabled,
+            )
+            added_count += 1
+
+    if m:
+        await c.session_mgr.broadcast(meeting_id, {"type": "meeting_updated", "meeting": m})
+    return {
+        "meeting": m,
+        "glossary": c.repo.list_glossary(meeting_id),
+        "added_glossary_count": added_count,
+    }
 
 
 @router.get("/meetings/{meeting_id}/glossary")

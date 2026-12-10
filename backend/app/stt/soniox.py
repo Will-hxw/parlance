@@ -321,21 +321,23 @@ class SonioxRealtimeProvider(STTProvider):
                     hit_endpoint = True
                     continue
                 is_trans = tk.get("translation_status") == "translation"
-                speaker = str(tk.get("speaker") or "1")
+                # Keep empty speaker on translation tokens so Coalescer matches active Speaker 2..N
+                raw_spk = tk.get("speaker")
+                speaker = str(raw_spk) if raw_spk not in (None, "") else ("" if is_trans else "1")
                 lang = str(tk.get("language") or "en")
                 src_lang = str(tk.get("source_language") or "")
                 raw_start = tk.get("start_ms")
                 raw_end = tk.get("end_ms")
-                start_ms = (
-                    self._timeline_mapper.map_to_wav_ms(int(raw_start), self._last_timeline_ms)
-                    if raw_start is not None
-                    else 0
-                )
-                end_ms = (
-                    self._timeline_mapper.map_to_wav_ms(int(raw_end), start_ms)
-                    if raw_end is not None
-                    else start_ms
-                )
+                if raw_start is not None:
+                    stt_s = int(raw_start)
+                    stt_e = int(raw_end) if raw_end is not None else stt_s
+                    start_ms, end_ms = self._timeline_mapper.map_span_to_wav_ms(
+                        stt_s, stt_e, fallback_wav_ms=self._last_timeline_ms
+                    )
+                else:
+                    # Never zero-out missing start_ms (prevents 00:00 jumps and false duration ceiling hits)
+                    start_ms = self._last_timeline_ms if (not is_trans and self._last_timeline_ms > 0) else -1
+                    end_ms = start_ms
                 parsed_tokens.append(
                     STTToken(
                         text=txt,
@@ -372,10 +374,10 @@ class SonioxAsyncProvider(AsyncBatchSTTProvider):
         proxy = config.proxy_url.strip() or None
 
         async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=20.0), proxy=proxy) as client:
-            # 1. Upload audio file
-            with open(file_path, "rb") as fp:
-                files = {"file": (file_path.name, fp, "audio/wav")}
-                r_up = await client.post(f"{base}/files", headers=headers, files=files)
+            # 1. Upload audio file off the event loop
+            file_bytes = await asyncio.to_thread(file_path.read_bytes)
+            files = {"file": (file_path.name, file_bytes, "audio/wav")}
+            r_up = await client.post(f"{base}/files", headers=headers, files=files)
             if r_up.status_code >= 400:
                 raise RuntimeError(f"Soniox 文件上传失败 (HTTP {r_up.status_code})：{r_up.text[:240]}")
             file_id = r_up.json().get("id")
@@ -443,7 +445,9 @@ class SonioxAsyncProvider(AsyncBatchSTTProvider):
 
 
 def _group_tokens_to_utterances(tokens: list[dict[str, Any]]) -> list[BatchUtteranceResult]:
-    """Group word-level tokens into speaker-coherent sentence utterances."""
+    """Group word-level tokens into speaker-coherent, bounded sentence utterances."""
+    from app.pipeline.coalescer import _detect_dominant_language
+
     results: list[BatchUtteranceResult] = []
     cur_spk: str | None = None
     cur_lang = "en"
@@ -458,7 +462,7 @@ def _group_tokens_to_utterances(tokens: list[dict[str, Any]]) -> list[BatchUtter
             results.append(
                 BatchUtteranceResult(
                     speaker_label=cur_spk or "1",
-                    language=cur_lang,
+                    language=_detect_dominant_language(text, cur_lang),
                     text=text,
                     start_ms=cur_start,
                     end_ms=cur_end,
@@ -472,14 +476,21 @@ def _group_tokens_to_utterances(tokens: list[dict[str, Any]]) -> list[BatchUtter
             continue
         spk = str(tk.get("speaker") or "1")
         lang = str(tk.get("language") or "en")
-        s_ms = int(tk.get("start_ms") or 0)
+        s_ms = int(tk.get("start_ms") or cur_end)
         e_ms = int(tk.get("end_ms") or s_ms)
 
         gap = s_ms - cur_end if cur_texts else 0
         prev_txt = "".join(cur_texts).strip()
         ends_sentence = bool(prev_txt) and prev_txt[-1] in ".?!。？！"
+        dur_ms = max(0, cur_end - cur_start) if cur_texts else 0
 
-        if cur_texts and (spk != cur_spk or gap > 2200 or (ends_sentence and len(prev_txt) > 120)):
+        if cur_texts and (
+            spk != cur_spk
+            or gap > 2200
+            or (ends_sentence and (len(prev_txt) > 120 or dur_ms >= 12000))
+            or len(prev_txt) >= 280
+            or dur_ms >= 25000
+        ):
             flush()
 
         if not cur_texts:

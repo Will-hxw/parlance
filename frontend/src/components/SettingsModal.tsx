@@ -123,7 +123,10 @@ export const SettingsModal: React.FC = () => {
   const handleTestSTT = async () => {
     setTestResults((r) => ({ ...r, stt: { busy: true } }));
     try {
-      const res = await api.testSTT(draft.stt as unknown as Record<string, unknown>);
+      const res = await api.testSTT(
+        draft.stt as unknown as Record<string, unknown>,
+        draft.proxy_url
+      );
       setTestResults((r) => ({ ...r, stt: { busy: false, ok: res.ok, message: res.message } }));
     } catch (err) {
       setTestResults((r) => ({
@@ -136,7 +139,11 @@ export const SettingsModal: React.FC = () => {
   const handleTestLLM = async (slotKey: SlotKey) => {
     setTestResults((r) => ({ ...r, [slotKey]: { busy: true } }));
     try {
-      const res = await api.testLLM(slotKey, draft[slotKey] as unknown as Record<string, unknown>);
+      const res = await api.testLLM(
+        slotKey,
+        draft[slotKey] as unknown as Record<string, unknown>,
+        draft.proxy_url
+      );
       setTestResults((r) => ({
         ...r,
         [slotKey]: { busy: false, ok: res.ok, message: res.message },
@@ -253,8 +260,10 @@ export const SettingsModal: React.FC = () => {
                     onChange={(pid) => {
                       const providerId = pid as AppSettings['stt']['provider'];
                       const preset = sttPresets.find((p) => p.id === providerId) as
-                        | { rt_model?: string; async_model?: string }
+                        | { name?: string; rt_model?: string; async_model?: string }
                         | undefined;
+                      const providerChanged = draft.stt.provider !== providerId;
+                      const keyIsMasked = draft.stt.api_key.includes('****');
                       setDraft({
                         ...draft,
                         stt: {
@@ -262,8 +271,17 @@ export const SettingsModal: React.FC = () => {
                           provider: providerId,
                           rt_model: preset?.rt_model || draft.stt.rt_model,
                           async_model: preset?.async_model || draft.stt.async_model,
+                          ...(providerChanged && keyIsMasked ? { api_key: '', has_api_key: false } : {}),
                         },
                       });
+                      setTestResults((r) => {
+                        const next = { ...r };
+                        delete next.stt;
+                        return next;
+                      });
+                      if (providerChanged && keyIsMasked) {
+                        pushToast('warning', `已切换为 ${preset?.name || providerId}，请重新填入该厂商的语音 API Key`);
+                      }
                     }}
                     options={sttPresets.map((p) => ({
                       value: String(p.id),
