@@ -168,10 +168,9 @@ class SonioxRealtimeProvider(STTProvider):
 
                     sender = asyncio.create_task(self._send_loop(ws))
                     receiver = asyncio.create_task(self._recv_loop(ws, cfg.channel))
-                    keepalive = asyncio.create_task(self._keepalive_loop(ws))
 
                     done, pending = await asyncio.wait(
-                        {sender, receiver, keepalive},
+                        {sender, receiver},
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     for task in pending:
@@ -210,8 +209,13 @@ class SonioxRealtimeProvider(STTProvider):
         )
 
     async def _send_loop(self, ws: Any) -> None:
+        """Send queued PCM/control frames; emit keepalive every 5s during silence (Soniox idle timeout is 20s)."""
         while not self._closed:
-            item = await self._audio_queue.get()
+            try:
+                item = await asyncio.wait_for(self._audio_queue.get(), timeout=5.0)
+            except asyncio.TimeoutError:
+                await ws.send(json.dumps({"type": "keepalive"}))
+                continue
             if item is None:
                 try:
                     await ws.send(b"")  # graceful EOF signal
@@ -221,14 +225,6 @@ class SonioxRealtimeProvider(STTProvider):
             if isinstance(item, bytes):
                 self.audio_bytes_sent += len(item)
             await ws.send(item)
-
-    async def _keepalive_loop(self, ws: Any) -> None:
-        while not self._closed:
-            await asyncio.sleep(25.0)
-            try:
-                await ws.send(json.dumps({"type": "keepalive"}))
-            except Exception:
-                return
 
     async def _recv_loop(self, ws: Any, channel: str) -> None:
         async for raw_msg in ws:
@@ -240,7 +236,12 @@ class SonioxRealtimeProvider(STTProvider):
                 continue
 
             if payload.get("error_code") or payload.get("error_message"):
+                err_code = payload.get("error_code")
                 err_msg = payload.get("error_message") or str(payload)
+                if err_code == 408 or "timeout" in str(err_msg).lower():
+                    # Transient idle/network timeout: reconnect quietly without spamming red error toasts
+                    logger.warning("Soniox [%s] transient timeout (%s): %s; reconnecting", channel, err_code, err_msg)
+                    raise RuntimeError(f"transient_timeout: {err_msg}")
                 await self._event_queue.put(
                     STTEvent(kind="error", channel=channel, message=f"Soniox 错误：{err_msg}")
                 )
