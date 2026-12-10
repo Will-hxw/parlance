@@ -71,8 +71,8 @@
     "advisor_cooldown_sec": 60,
     "digest_interval_utterances": 18,
     "digest_interval_sec": 300,
-    "vad_silence_hold_sec": 1.5,
-    "vad_energy_threshold": 0.012,
+    "vad_silence_hold_sec": 6.0,
+    "vad_energy_threshold": 0.005,
     "timeline_order": "original_first"
   },
   "audio": {

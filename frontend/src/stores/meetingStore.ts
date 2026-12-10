@@ -58,6 +58,7 @@ interface MeetingStoreState {
   showDebugDrawer: boolean;
   advisorTab: 'advisor' | 'digest' | 'review';
   quotedUtteranceId: string | null;
+  highlightedUtteranceId: string | null;
   toasts: ToastItem[];
 
   // Actions
@@ -80,6 +81,7 @@ interface MeetingStoreState {
   setLatestDigest: (digest: LiveDigest) => void;
   appendChatMessage: (msg: ChatMessage) => void;
   setQuotedUtteranceId: (id: string | null) => void;
+  highlightUtterance: (id: string | null) => void;
   setAdvisorTab: (tab: 'advisor' | 'digest' | 'review') => void;
   toggleHistory: (v?: boolean) => void;
   toggleChatColumn: (v?: boolean) => void;
@@ -123,6 +125,7 @@ export const useMeetingStore = create<MeetingStoreState>((set, get) => ({
   showDebugDrawer: false,
   advisorTab: 'advisor',
   quotedUtteranceId: null,
+  highlightedUtteranceId: null,
   toasts: [],
 
   initApp: async () => {
@@ -360,6 +363,16 @@ export const useMeetingStore = create<MeetingStoreState>((set, get) => ({
         showChatColumn: nextShow,
       };
     }),
+  highlightUtterance: (id) => {
+    set({ highlightedUtteranceId: id });
+    if (id) {
+      window.setTimeout(() => {
+        if (get().highlightedUtteranceId === id) {
+          set({ highlightedUtteranceId: null });
+        }
+      }, 2400);
+    }
+  },
   setAdvisorTab: (advisorTab) => set({ advisorTab }),
   toggleHistory: (v) => set((s) => ({ showHistory: v ?? !s.showHistory })),
   toggleChatColumn: (v) =>

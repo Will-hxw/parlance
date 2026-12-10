@@ -234,8 +234,8 @@ class PipelineConfig(BaseModel):
     advisor_cooldown_sec: int = 60
     digest_interval_utterances: int = 18
     digest_interval_sec: int = 300
-    vad_silence_hold_sec: float = 1.5
-    vad_energy_threshold: float = 0.012
+    vad_silence_hold_sec: float = 6.0
+    vad_energy_threshold: float = 0.005
     timeline_order: Literal["original_first", "translation_first"] = "original_first"
 
 

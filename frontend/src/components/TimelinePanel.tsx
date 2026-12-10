@@ -53,8 +53,10 @@ export const TimelinePanel: React.FC = () => {
     utterances,
     drafts,
     settings,
+    highlightedUtteranceId,
     upsertSpeaker,
     upsertUtterance,
+    applySnapshot,
     setQuotedUtteranceId,
     setAdvisorTab,
     pushToast,
@@ -117,6 +119,21 @@ export const TimelinePanel: React.FC = () => {
     estimateSize: () => 122,
     overscan: 8,
   });
+
+  useEffect(() => {
+    if (!highlightedUtteranceId) return;
+    let idx = filteredUtterances.findIndex((u) => u.id === highlightedUtteranceId);
+    if (idx < 0 && (searchText || filterSpeakerId || starredOnly)) {
+      setSearchText('');
+      setFilterSpeakerId('');
+      setStarredOnly(false);
+      idx = utterances.findIndex((u) => u.id === highlightedUtteranceId);
+    }
+    if (idx >= 0) {
+      setAutoFollow(false);
+      virtualizer.scrollToIndex(idx, { align: 'center', behavior: 'smooth' });
+    }
+  }, [highlightedUtteranceId, filteredUtterances, utterances, searchText, filterSpeakerId, starredOnly, virtualizer]);
 
   useEffect(() => {
     if (utterances.length > prevCountRef.current) {
@@ -247,6 +264,19 @@ export const TimelinePanel: React.FC = () => {
       const res = await api.updateUtterance(utteranceId, { speaker_id: newSpeakerId });
       upsertUtterance(res.utterance);
       setEditingSpeaker(null);
+    } catch (err) {
+      pushToast('error', (err as Error).message);
+    }
+  };
+
+  const handleMergeSpeaker = async (sourceSpeakerId: string, targetSpeakerId: string) => {
+    try {
+      const res = await api.mergeSpeaker(sourceSpeakerId, targetSpeakerId);
+      if (res.snapshot) {
+        applySnapshot(res.snapshot);
+      }
+      setEditingSpeaker(null);
+      pushToast('info', '已合并整场说话人');
     } catch (err) {
       pushToast('error', (err as Error).message);
     }
@@ -471,9 +501,18 @@ export const TimelinePanel: React.FC = () => {
                     }}
                   >
                     <article
-                      className="group relative overflow-hidden rounded-[16px] px-4 py-3.5 transition-colors"
+                      className="group relative overflow-hidden rounded-[16px] px-4 py-3.5 transition-all duration-300"
                       style={{
-                        background: u.is_starred ? 'var(--missed-fill)' : 'var(--surface)',
+                        background:
+                          highlightedUtteranceId === u.id
+                            ? 'var(--selected-fill)'
+                            : u.is_starred
+                              ? 'var(--missed-fill)'
+                              : 'var(--surface)',
+                        boxShadow:
+                          highlightedUtteranceId === u.id
+                            ? 'inset 0 0 0 1.5px var(--selected-badge)'
+                            : 'none',
                       }}
                     >
                       {/* Meta row */}
@@ -759,24 +798,51 @@ export const TimelinePanel: React.FC = () => {
               </div>
 
               {speakers.length > 1 && (
-                <div className="pt-2">
-                  <div className="mb-1.5 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                    单句改派
+                <div className="space-y-2.5 pt-2">
+                  <div>
+                    <div className="mb-1.5 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                      仅改派本句
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {speakers
+                        .filter((s) => s.id !== editingSpeaker.speaker.id)
+                        .map((s) => (
+                          <button
+                            key={s.id}
+                            onClick={() =>
+                              handleReassignSpeaker(editingSpeaker.utteranceId, s.id)
+                            }
+                            className="tactile btn-surface rounded-[8px] px-2.5 py-1 text-[11.5px]"
+                          >
+                            {s.display_name}
+                          </button>
+                        ))}
+                    </div>
                   </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {speakers
-                      .filter((s) => s.id !== editingSpeaker.speaker.id)
-                      .map((s) => (
-                        <button
-                          key={s.id}
-                          onClick={() =>
-                            handleReassignSpeaker(editingSpeaker.utteranceId, s.id)
-                          }
-                          className="tactile btn-surface rounded-[8px] px-2.5 py-1 text-[11.5px]"
-                        >
-                          {s.display_name}
-                        </button>
-                      ))}
+
+                  <div>
+                    <div className="mb-1.5 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                      整场合并到（消除重复说话人）
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {speakers
+                        .filter((s) => s.id !== editingSpeaker.speaker.id)
+                        .map((s) => (
+                          <button
+                            key={`merge-${s.id}`}
+                            onClick={() =>
+                              handleMergeSpeaker(editingSpeaker.speaker.id, s.id)
+                            }
+                            className="tactile rounded-[8px] px-2.5 py-1 text-[11.5px] font-medium"
+                            style={{
+                              background: 'var(--selected-fill)',
+                              color: 'var(--selected-ink)',
+                            }}
+                          >
+                            合并至 {s.display_name}
+                          </button>
+                        ))}
+                    </div>
                   </div>
                 </div>
               )}

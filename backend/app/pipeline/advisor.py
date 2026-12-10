@@ -37,19 +37,52 @@ class MeetingAdvisorEngine:
         self.assembler = assembler
         self.broadcast = broadcast
 
+    def _format_range_label(self, utts: list[dict[str, Any]]) -> str:
+        if not utts:
+            return ""
+        s_ms = min(int(u.get("start_ms", 0)) for u in utts)
+        e_ms = max(int(u.get("end_ms") or u.get("start_ms", 0)) for u in utts)
+        s_str = format_timestamp_ms(s_ms)
+        e_str = format_timestamp_ms(e_ms)
+        if s_str == e_str or len(utts) == 1:
+            return f"{s_str}（共 {len(utts)} 条）"
+        return f"{s_str} – {e_str}（共 {len(utts)} 条）"
+
+    def _format_utterances_block(
+        self, utts: list[dict[str, Any]], speakers: dict[str, dict[str, Any]]
+    ) -> str:
+        lines: list[str] = []
+        for u in utts:
+            sp = speakers.get(u["speaker_id"], {})
+            ts = format_timestamp_ms(int(u.get("start_ms", 0)))
+            orig = u.get("corrected_text") or u.get("raw_asr_text") or ""
+            trans = u.get("semantic_translation") or u.get("draft_translation") or ""
+            if trans:
+                lines.append(f"[{ts}] {sp.get('display_name', 'Speaker')}: {orig}\n  意译: {trans}")
+            else:
+                lines.append(f"[{ts}] {sp.get('display_name', 'Speaker')}: {orig}")
+        return "\n".join(lines)
+
     def _summarize_recent_advisor_cards(self, meeting_id: str, limit: int = 3) -> str:
         cards = self.repo.list_advisor_cards(meeting_id)[:limit]
         if not cards:
             return ""
         blocks: list[str] = []
         for idx, c in enumerate(cards, start=1):
-            lines = [f"{idx}. [{c.get('topic_tag', '洞察')}] {c.get('insight_zh', '')}"]
+            r_start = c.get("range_start_ms")
+            r_end = c.get("range_end_ms")
+            span = ""
+            if r_start is not None:
+                s_s = format_timestamp_ms(int(r_start))
+                e_s = format_timestamp_ms(int(r_end if r_end is not None else r_start))
+                span = f"({s_s}–{e_s}) " if s_s != e_s else f"({s_s}) "
+            lines = [f"{idx}. {span}[{c.get('topic_tag', '洞察')}] {c.get('insight_zh', '')}"]
             for qi, q in enumerate(c.get("questions") or [], start=1):
                 angle = q.get("angle_zh", "") if isinstance(q, dict) else ""
                 en = q.get("speakable_en", "") if isinstance(q, dict) else ""
                 lines.append(f"   - 建议追问{qi}：{angle} | 英文：\"{en}\"")
             blocks.append("\n".join(lines))
-        return "\n".join(blocks)[:1800]
+        return "\n".join(blocks)[:2000]
 
     async def generate_advisor_card(
         self,
@@ -59,26 +92,55 @@ class MeetingAdvisorEngine:
         utterance_ids: list[str] | None = None,
         action_hint: str = "",
     ) -> dict[str, Any]:
-        """Generate a high-density Advisor Card with Chinese insight + speakable English questions."""
+        """Generate an incremental Advisor Card with strict old-vs-new boundary & recording range."""
         speakers = {s["id"]: s for s in self.repo.list_speakers(meeting_id)}
-        target_utts: list[dict] = []
-        if utterance_ids:
-            for uid in utterance_ids:
-                u = self.repo.get_utterance(uid)
-                if u:
-                    target_utts.append(u)
-        else:
-            target_utts = self.repo.list_recent_utterances(meeting_id, limit=6)
+        all_utts = self.repo.list_utterances(meeting_id)
+        existing_cards = self.repo.list_advisor_cards(meeting_id)
 
-        focus_lines: list[str] = []
-        for u in target_utts:
-            sp = speakers.get(u["speaker_id"], {})
-            ts = format_timestamp_ms(int(u.get("start_ms", 0)))
-            focus_lines.append(
-                f"[{ts}] {sp.get('display_name', 'Speaker')}: "
-                f"{u.get('corrected_text', '')}\n意译: {u.get('semantic_translation', '')}"
+        # Compute incremental watermark from previous timeline-wide cards (auto/manual)
+        last_advisor_seq = max(
+            (
+                int(c.get("last_utterance_seq") or 0)
+                for c in existing_cards
+                if c.get("trigger_type") in ("auto", "manual")
+            ),
+            default=0,
+        )
+
+        target_utts: list[dict] = []
+        effective_hint = action_hint
+        if utterance_ids:
+            id_set = set(utterance_ids)
+            target_utts = [u for u in all_utts if u["id"] in id_set]
+        else:
+            unseen = [u for u in all_utts if int(u["seq_no"]) > last_advisor_seq]
+            if unseen:
+                target_utts = unseen[-12:]
+            else:
+                target_utts = all_utts[-6:]
+                if target_utts and existing_cards and not effective_hint:
+                    effective_hint = (
+                        "以上发言此前已出过参谋卡，用户主动再次点击分析：请换一个完全不同或更深一层的切入角度剖析，切勿重复旧卡观点。"
+                    )
+
+        if not target_utts:
+            raise ValueError("当前还没有发言记录，请先开始录音或导入音频后再分析。")
+
+        # Split bridge context (up to 5 already-analyzed utterances immediately before target_utts)
+        first_target_seq = min(int(u["seq_no"]) for u in target_utts)
+        bridge_utts = [u for u in all_utts if int(u["seq_no"]) < first_target_seq][-5:]
+
+        focus_text = self._format_utterances_block(target_utts, speakers)
+        bridge_text = self._format_utterances_block(bridge_utts, speakers)
+        target_range_label = self._format_range_label(target_utts)
+
+        latest_digest = self.repo.get_latest_digest(meeting_id)
+        digest_range_label = ""
+        if latest_digest and latest_digest.get("covered_end_ms") is not None:
+            digest_range_label = (
+                f"已覆盖 00:00 – {format_timestamp_ms(int(latest_digest['covered_end_ms']))}"
+                f" · 截至第 {latest_digest.get('last_utterance_seq', 0)} 句"
             )
-        focus_text = "\n".join(focus_lines)
 
         # Offline rehearsal demo fallback if user hasn't entered an LLM key yet
         advisor_slot = self.llm_router.get_slot("llm_advisor")
@@ -109,18 +171,20 @@ class MeetingAdvisorEngine:
 
         ctx = self.assembler.assemble(
             meeting_id,
-            recent_limit=20,
-            recall_query=focus_text[:400] or action_hint,
+            recent_limit=6,
+            recall_query=focus_text[:400] or effective_hint,
         )
         recent_cards_summary = self._summarize_recent_advisor_cards(meeting_id, limit=3)
         messages = build_advisor_card_messages(
             l1_static_anchor=ctx.l1_static_anchor,
             l2_rolling_digest=ctx.l2_rolling_digest,
-            l3_recent_window=ctx.l3_recent_window,
             l4_recalled=ctx.l4_recalled_evidence,
             focus_utterances_text=focus_text,
             recent_cards_summary=recent_cards_summary,
-            action_hint=action_hint,
+            bridge_context_text=bridge_text,
+            digest_range_label=digest_range_label,
+            target_range_label=target_range_label,
+            action_hint=effective_hint,
         )
         parsed, resp = await self.llm_router.complete_structured(
             "llm_advisor", messages, AdvisorCardSchema
@@ -142,10 +206,12 @@ class MeetingAdvisorEngine:
         return card
 
     async def refresh_live_digest(self, meeting_id: str) -> dict[str, Any]:
-        """Incrementally update the structured rolling Live Digest."""
+        """Incrementally update the structured rolling Live Digest with explicit old/new range boundaries."""
         latest = self.repo.get_latest_digest(meeting_id)
         last_seq = int(latest["last_utterance_seq"]) if latest else 0
         all_utts = self.repo.list_utterances(meeting_id)
+        if not all_utts:
+            raise ValueError("当前还没有发言记录，请先录音或导入音频。")
         new_utts = [u for u in all_utts if int(u["seq_no"]) > last_seq]
         if not new_utts and latest:
             return latest
@@ -153,14 +219,15 @@ class MeetingAdvisorEngine:
         target_utts = new_utts if new_utts else all_utts[-25:]
         max_seq = max((int(u["seq_no"]) for u in all_utts), default=0)
         speakers = {s["id"]: s for s in self.repo.list_speakers(meeting_id)}
+        new_text = self._format_utterances_block(target_utts, speakers)
 
-        lines = [
-            f"[{format_timestamp_ms(int(u.get('start_ms', 0)))}] "
-            f"{speakers.get(u['speaker_id'], {}).get('display_name', 'Speaker')}: "
-            f"{u.get('corrected_text', '')} | 译: {u.get('semantic_translation', '')}"
-            for u in target_utts
-        ]
-        new_text = "\n".join(lines)
+        previous_range_label = ""
+        if latest and latest.get("covered_end_ms") is not None:
+            previous_range_label = (
+                f"00:00 – {format_timestamp_ms(int(latest['covered_end_ms']))}"
+                f"（第 1~{last_seq} 句）"
+            )
+        new_range_label = self._format_range_label(target_utts)
 
         advisor_slot = self.llm_router.get_slot("llm_advisor")
         if not advisor_slot.api_key.strip():
@@ -199,6 +266,8 @@ class MeetingAdvisorEngine:
             l1_static_anchor=ctx.l1_static_anchor,
             previous_digest_json=prev_json,
             new_utterances_text=new_text,
+            previous_range_label=previous_range_label,
+            new_range_label=new_range_label,
         )
         parsed, resp = await self.llm_router.complete_structured(
             "llm_advisor", messages, LiveDigestSchema
@@ -310,9 +379,12 @@ class MeetingAdvisorEngine:
         )
 
         chunks: list[str] = []
-        async for delta in self.llm_router.stream_chat(slot_name, messages):
-            chunks.append(delta)
-            yield {"type": "delta", "text": delta}
+        async for kind, delta in self.llm_router.stream_chat_events(slot_name, messages):
+            if kind == "thinking":
+                yield {"type": "thinking", "text": delta}
+            else:
+                chunks.append(delta)
+                yield {"type": "delta", "text": delta}
 
         full_reply = "".join(chunks).strip() or "（模型未返回内容）"
         assistant_msg = self.repo.create_chat_message(

@@ -43,6 +43,7 @@ export const ChatColumn: React.FC = () => {
   const [chatInput, setChatInput] = useState('');
   const [chatSending, setChatSending] = useState(false);
   const [streamingReply, setStreamingReply] = useState('');
+  const [streamingThinking, setStreamingThinking] = useState('');
   const [pastedImage, setPastedImage] = useState<{
     image_path: string;
     thumb_url: string;
@@ -72,7 +73,7 @@ export const ChatColumn: React.FC = () => {
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [chatMessages.length, streamingReply, chatSending]);
+  }, [chatMessages.length, streamingReply, streamingThinking, chatSending]);
 
   useEffect(() => {
     if (quotedUtteranceId) {
@@ -133,6 +134,7 @@ export const ChatColumn: React.FC = () => {
 
     setChatSending(true);
     setStreamingReply('');
+    setStreamingThinking('');
 
     const imgPath = pastedImage?.image_path || '';
     const qId = quotedUtteranceId || '';
@@ -143,17 +145,22 @@ export const ChatColumn: React.FC = () => {
 
     try {
       let acc = '';
+      let thinkAcc = '';
       await api.streamChat(
         meeting.id,
         { content: text, image_path: imgPath, quoted_utterance_id: qId },
         (evt) => {
           if (evt.type === 'user_message' && evt.message) {
             appendChatMessage(evt.message as never);
+          } else if (evt.type === 'thinking') {
+            thinkAcc += String(evt.text || '');
+            setStreamingThinking(thinkAcc);
           } else if (evt.type === 'delta') {
             acc += String(evt.text || '');
             setStreamingReply(acc);
           } else if (evt.type === 'done' && evt.message) {
             setStreamingReply('');
+            setStreamingThinking('');
             appendChatMessage(evt.message as never);
           } else if (evt.type === 'error') {
             pushToast('error', String(evt.message || '回复失败'));
@@ -164,6 +171,7 @@ export const ChatColumn: React.FC = () => {
       pushToast('error', (err as Error).message);
     } finally {
       setChatSending(false);
+      setStreamingThinking('');
     }
   };
 
@@ -282,12 +290,24 @@ export const ChatColumn: React.FC = () => {
                       dangerouslySetInnerHTML={{ __html: renderMarkdownHtml(streamingReply) }}
                     />
                   ) : (
-                    <div
-                      className="flex items-center gap-2 text-[12.5px]"
-                      style={{ color: 'var(--selected-ink)' }}
-                    >
-                      <Loader2 size={13} className="animate-spin" />
-                      <span>思考中...</span>
+                    <div className="space-y-1">
+                      <div
+                        className="flex items-center gap-2 text-[12.5px] font-medium"
+                        style={{ color: 'var(--selected-ink)' }}
+                      >
+                        <Loader2 size={13} className="animate-spin shrink-0" />
+                        <span>思考中…</span>
+                      </div>
+                      {streamingThinking && (
+                        <p
+                          className="m-0 text-[11.5px] leading-relaxed opacity-75"
+                          style={{ color: 'var(--selected-ink)' }}
+                        >
+                          {streamingThinking.replace(/\s+/g, ' ').trim().length > 72
+                            ? '…' + streamingThinking.replace(/\s+/g, ' ').trim().slice(-72)
+                            : streamingThinking.replace(/\s+/g, ' ').trim()}
+                        </p>
+                      )}
                     </div>
                   )}
                 </div>

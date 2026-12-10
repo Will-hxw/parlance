@@ -128,9 +128,12 @@ class MeetingReviewer:
             glossary_text="\n".join(glossary_lines),
         )
         chunks: list[str] = []
-        async for delta in self.llm_router.stream_chat("llm_advisor", messages, max_tokens=4096):
-            chunks.append(delta)
-            yield {"type": "delta", "text": delta}
+        async for kind, delta in self.llm_router.stream_chat_events("llm_advisor", messages, max_tokens=6144):
+            if kind == "thinking":
+                yield {"type": "thinking", "text": delta}
+            else:
+                chunks.append(delta)
+                yield {"type": "delta", "text": delta}
 
         md = "".join(chunks).strip()
         if not md:

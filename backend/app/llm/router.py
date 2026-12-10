@@ -128,7 +128,12 @@ class LLMRouter:
                     )
                 else:
                     resp = await self._call_openai(
-                        slot, messages, json_mode=json_mode, temperature=temperature, max_tokens=max_tokens
+                        slot,
+                        messages,
+                        json_mode=json_mode,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        slot_name=slot_name,
                     )
                 resp.latency_ms = int((time.perf_counter() - t0) * 1000)
                 return resp
@@ -200,23 +205,38 @@ class LLMRouter:
             resp2.usage.estimated_cost_usd += resp.usage.estimated_cost_usd
             return parsed, resp2
 
-    async def stream_chat(
+    def _apply_deepseek_thinking_policy(
+        self, payload: dict[str, Any], slot: LLMSlotConfig, slot_name: SlotName
+    ) -> None:
+        """
+        Smart thinking balance for DeepSeek official API:
+          - Slot 1 (llm_refine): disable thinking for instant ~2s real-time colloquial translation
+          - Slot 2 (llm_advisor) & Slot 3 (llm_vision): keep thinking enabled with reasoning_effort='low'
+            for strong analytical depth at fast speed (~5s Flash / ~18-22s V4 Pro)
+        """
+        if "deepseek" not in slot.model.lower() or "deepseek.com" not in slot.base_url.lower():
+            return
+        if slot_name == "llm_refine":
+            payload["thinking"] = {"type": "disabled"}
+        else:
+            payload["reasoning_effort"] = "low"
+
+    async def stream_chat_events(
         self,
         slot_name: SlotName,
         messages: list[dict[str, Any]],
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
-    ) -> AsyncIterator[str]:
-        """Yield incremental text chunks for streaming copilot chat."""
+    ) -> AsyncIterator[tuple[str, str]]:
+        """Yield ('thinking' | 'content', text_chunk) pairs for responsive streaming UX."""
         slot = self.get_slot(slot_name)
         if not slot.api_key.strip():
             raise LLMError(f"模型槽位 [{slot_name}] 尚未填写 API Key，请先在设置中心配置。")
 
         if slot.protocol != "openai":
-            # Graceful non-streaming fallback for Gemini/Anthropic protocols
             resp = await self.complete(slot_name, messages, temperature=temperature, max_tokens=max_tokens)
-            yield resp.content
+            yield ("content", resp.content)
             return
 
         endpoint = _normalize_openai_endpoint(slot.base_url)
@@ -234,58 +254,66 @@ class LLMRouter:
         }
         if "omni" in slot.model.lower():
             payload["modalities"] = ["text"]
-        if "deepseek" in slot.model.lower() and "deepseek.com" in slot.base_url.lower():
-            payload["thinking"] = {"type": "disabled"}
+        self._apply_deepseek_thinking_policy(payload, slot, slot_name)
+
+        async def _consume(resp_obj: httpx.Response) -> AsyncIterator[tuple[str, str]]:
+            async for line in resp_obj.aiter_lines():
+                if not line or not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                reason_part = delta.get("reasoning_content")
+                if reason_part:
+                    yield ("thinking", reason_part)
+                text_part = delta.get("content")
+                if text_part:
+                    yield ("content", text_part)
 
         async with self._build_client(slot.timeout_sec) as client:
             async with client.stream("POST", endpoint, headers=headers, json=payload) as r:
-                if r.status_code == 400 and "thinking" in payload:
+                if r.status_code == 400 and ("thinking" in payload or "reasoning_effort" in payload):
                     body = await r.aread()
-                    if "thinking" in body.decode("utf-8", errors="replace").lower():
+                    b_low = body.decode("utf-8", errors="replace").lower()
+                    if "thinking" in b_low or "reasoning_effort" in b_low:
                         payload.pop("thinking", None)
+                        payload.pop("reasoning_effort", None)
                         async with client.stream("POST", endpoint, headers=headers, json=payload) as r2:
                             if r2.status_code >= 400:
                                 body2 = await r2.aread()
                                 raise _classify_http_error(r2.status_code, body2.decode("utf-8", errors="replace"))
-                            async for line in r2.aiter_lines():
-                                if not line or not line.startswith("data:"):
-                                    continue
-                                data_str = line[5:].strip()
-                                if data_str == "[DONE]":
-                                    break
-                                try:
-                                    chunk = json.loads(data_str)
-                                except json.JSONDecodeError:
-                                    continue
-                                choices = chunk.get("choices") or []
-                                if not choices:
-                                    continue
-                                delta = choices[0].get("delta") or {}
-                                text_part = delta.get("content")
-                                if text_part:
-                                    yield text_part
+                            async for ev in _consume(r2):
+                                yield ev
                         return
                     raise _classify_http_error(r.status_code, body.decode("utf-8", errors="replace"))
                 if r.status_code >= 400:
                     body = await r.aread()
                     raise _classify_http_error(r.status_code, body.decode("utf-8", errors="replace"))
-                async for line in r.aiter_lines():
-                    if not line or not line.startswith("data:"):
-                        continue
-                    data_str = line[5:].strip()
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(data_str)
-                    except json.JSONDecodeError:
-                        continue
-                    choices = chunk.get("choices") or []
-                    if not choices:
-                        continue
-                    delta = choices[0].get("delta") or {}
-                    text_part = delta.get("content")
-                    if text_part:
-                        yield text_part
+                async for ev in _consume(r):
+                    yield ev
+
+    async def stream_chat(
+        self,
+        slot_name: SlotName,
+        messages: list[dict[str, Any]],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> AsyncIterator[str]:
+        """Yield incremental content text chunks (backwards-compatible wrapper)."""
+        async for kind, chunk in self.stream_chat_events(
+            slot_name, messages, temperature=temperature, max_tokens=max_tokens
+        ):
+            if kind == "content":
+                yield chunk
 
     # ───────────────────────── Provider Implementations ─────────────────────────
 
@@ -297,6 +325,7 @@ class LLMRouter:
         json_mode: bool,
         temperature: float | None,
         max_tokens: int | None,
+        slot_name: SlotName = "llm_refine",
     ) -> LLMResponse:
         endpoint = _normalize_openai_endpoint(slot.base_url)
         headers = {
@@ -312,16 +341,18 @@ class LLMRouter:
         }
         if "omni" in slot.model.lower():
             payload["modalities"] = ["text"]
-        if "deepseek" in slot.model.lower() and "deepseek.com" in slot.base_url.lower():
-            payload["thinking"] = {"type": "disabled"}
+        self._apply_deepseek_thinking_policy(payload, slot, slot_name)
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
 
         async with self._build_client(slot.timeout_sec) as client:
             r = await client.post(endpoint, headers=headers, json=payload)
-            if r.status_code == 400 and "thinking" in payload and "thinking" in r.text.lower():
-                payload.pop("thinking", None)
-                r = await client.post(endpoint, headers=headers, json=payload)
+            if r.status_code == 400 and ("thinking" in payload or "reasoning_effort" in payload):
+                rl = r.text.lower()
+                if "thinking" in rl or "reasoning_effort" in rl:
+                    payload.pop("thinking", None)
+                    payload.pop("reasoning_effort", None)
+                    r = await client.post(endpoint, headers=headers, json=payload)
             # Some providers/models (e.g. certain multimodal endpoints) reject response_format
             if r.status_code == 400 and json_mode and "response_format" in r.text.lower():
                 payload.pop("response_format", None)

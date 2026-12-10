@@ -246,6 +246,22 @@ class MeetingRepository:
         )
         return self.get_speaker(speaker_id)
 
+    def merge_speaker(self, source_speaker_id: str, target_speaker_id: str) -> dict[str, Any] | None:
+        """Merge all utterances from source_speaker_id into target_speaker_id and remove duplicate speaker."""
+        if source_speaker_id == target_speaker_id:
+            return self.get_speaker(target_speaker_id)
+        src = self.get_speaker(source_speaker_id)
+        tgt = self.get_speaker(target_speaker_id)
+        if not src or not tgt or src["meeting_id"] != tgt["meeting_id"]:
+            return None
+        with self.db.transaction() as conn:
+            conn.execute(
+                "UPDATE utterances SET speaker_id = ?, updated_at = ? WHERE speaker_id = ?",
+                (target_speaker_id, _utc_now(), source_speaker_id),
+            )
+            conn.execute("DELETE FROM speakers WHERE id = ?", (source_speaker_id,))
+        return self.get_speaker(target_speaker_id)
+
     # ───────────────────────── Utterances ─────────────────────────
 
     def _next_seq_no(self, meeting_id: str) -> int:
@@ -750,6 +766,28 @@ class MeetingRepository:
             row["questions"] = json.loads(row.pop("questions_json", "[]") or "[]")
         except Exception:
             row["questions"] = []
+        # Compute exact recording time range & max seq_no covered by source_utterance_ids
+        src_ids = [str(x) for x in row["source_utterance_ids"] if x]
+        range_start: int | None = None
+        range_end: int | None = None
+        last_seq = 0
+        if src_ids:
+            placeholders = ",".join("?" for _ in src_ids)
+            stats = self.db.query_one(
+                f"""
+                SELECT MIN(start_ms) AS min_s, MAX(end_ms) AS max_e, MAX(seq_no) AS max_seq
+                FROM utterances
+                WHERE id IN ({placeholders})
+                """,
+                tuple(src_ids),
+            )
+            if stats and stats.get("min_s") is not None:
+                range_start = int(stats["min_s"])
+                range_end = int(stats["max_e"]) if stats.get("max_e") is not None else range_start
+                last_seq = int(stats.get("max_seq") or 0)
+        row["range_start_ms"] = range_start
+        row["range_end_ms"] = range_end
+        row["last_utterance_seq"] = last_seq
         return row
 
     def create_advisor_card(
@@ -806,6 +844,20 @@ class MeetingRepository:
                 row[dst] = json.loads(row.pop(src, "[]") or "[]")
             except Exception:
                 row[dst] = []
+        covered_end_ms: int | None = None
+        last_seq = int(row.get("last_utterance_seq") or 0)
+        if last_seq > 0 and row.get("meeting_id"):
+            st = self.db.query_one(
+                """
+                SELECT MAX(end_ms) AS max_e
+                FROM utterances
+                WHERE meeting_id = ? AND seq_no <= ?
+                """,
+                (row["meeting_id"], last_seq),
+            )
+            if st and st.get("max_e") is not None:
+                covered_end_ms = int(st["max_e"])
+        row["covered_end_ms"] = covered_end_ms
         return row
 
     def create_live_digest(

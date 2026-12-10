@@ -115,6 +115,15 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
+  mergeSpeaker: (sourceSpeakerId: string, targetSpeakerId: string) =>
+    request<{ ok: boolean; speaker: Speaker; snapshot: MeetingSnapshot }>(
+      `/api/speakers/${sourceSpeakerId}/merge`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target_speaker_id: targetSpeakerId }),
+      }
+    ),
   retryRefine: (utteranceId: string) =>
     request<{ utterance: Utterance }>(`/api/utterances/${utteranceId}/retry-refine`, {
       method: 'POST',

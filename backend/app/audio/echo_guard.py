@@ -49,9 +49,9 @@ class EnergyVADGate:
 
     def __init__(
         self,
-        threshold: float = 0.010,
-        hold_sec: float = 1.5,
-        pre_roll_chunks: int = 8,
+        threshold: float = 0.005,
+        hold_sec: float = 6.0,
+        pre_roll_chunks: int = 15,
         chunk_duration_sec: float = 0.04,
     ) -> None:
         self.threshold = threshold

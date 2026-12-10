@@ -50,6 +50,10 @@ def _looks_incomplete(text: str) -> bool:
     return True
 
 
+def _is_punct_or_space(text: str) -> bool:
+    return not any(ch.isalnum() or "\u4e00" <= ch <= "\u9fff" for ch in text)
+
+
 def _join_tokens(existing: str, addition: str) -> str:
     if not existing:
         return addition.strip()
@@ -138,9 +142,13 @@ class UtteranceCoalescer:
         for tk in tokens:
             spk = "mic_local" if channel == "mic" and tk.speaker in ("", "1", "mic_local") else (tk.speaker or "1")
             if tk.is_final:
-                # Rule 1: Speaker switch -> flush prior speaker immediately
+                # Ignore spurious speaker-ID flip on pure punctuation / whitespace tokens
                 if slot.final_text and slot.speaker_label and spk != slot.speaker_label:
-                    flushed.append(self._pop_slot(channel, slot))
+                    if _is_punct_or_space(tk.text):
+                        spk = slot.speaker_label
+                    else:
+                        # Rule 1: Genuine speaker switch -> flush prior speaker immediately
+                        flushed.append(self._pop_slot(channel, slot))
 
                 if not slot.final_text:
                     slot.speaker_label = spk

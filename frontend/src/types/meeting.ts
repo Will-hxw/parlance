@@ -95,6 +95,9 @@ export interface AdvisorCard {
   meeting_id: string;
   trigger_type: string;
   source_utterance_ids: string[];
+  range_start_ms?: number | null;
+  range_end_ms?: number | null;
+  last_utterance_seq?: number;
   topic_tag: string;
   insight_zh: string;
   questions: AdvisorQuestion[];
@@ -107,6 +110,7 @@ export interface LiveDigest {
   meeting_id: string;
   version: number;
   last_utterance_seq: number;
+  covered_end_ms?: number | null;
   current_topic: string;
   key_points: { speaker: string; point: string }[];
   consensus: string[];

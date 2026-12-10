@@ -54,6 +54,10 @@ class UpdateSpeakerReq(BaseModel):
     color_token: str | None = None
 
 
+class MergeSpeakerReq(BaseModel):
+    target_speaker_id: str
+
+
 class UpdateUtteranceReq(BaseModel):
     speaker_id: str | None = None
     corrected_text: str | None = None
@@ -182,6 +186,22 @@ async def api_update_speaker(speaker_id: str, req: UpdateSpeakerReq):
         raise HTTPException(status_code=404, detail="说话人不存在")
     await c.session_mgr.broadcast(sp["meeting_id"], {"type": "speaker_updated", "speaker": sp})
     return {"speaker": sp}
+
+
+@router.post("/speakers/{speaker_id}/merge")
+async def api_merge_speaker(speaker_id: str, req: MergeSpeakerReq):
+    c = get_container()
+    src = c.repo.get_speaker(speaker_id)
+    if not src:
+        raise HTTPException(status_code=404, detail="待合并的说话人不存在")
+    meeting_id = src["meeting_id"]
+    merged = c.repo.merge_speaker(speaker_id, req.target_speaker_id)
+    if not merged:
+        raise HTTPException(status_code=400, detail="目标说话人无效")
+    snap = c.repo.get_meeting_snapshot(meeting_id)
+    if snap:
+        await c.session_mgr.broadcast(meeting_id, {"type": "state_sync", "snapshot": snap})
+    return {"ok": True, "speaker": merged, "snapshot": snap}
 
 
 @router.patch("/utterances/{utterance_id}")

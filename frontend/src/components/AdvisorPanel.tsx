@@ -8,6 +8,46 @@ function renderMarkdownHtml(md: string): string {
   return marked.parse(md || '', { async: false, breaks: true }) as string;
 }
 
+function formatRecTime(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) {
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function formatLocalClock(iso?: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(11, 16);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function formatCardSpan(card: {
+  range_start_ms?: number | null;
+  range_end_ms?: number | null;
+  created_at: string;
+}): string {
+  if (card.range_start_ms !== undefined && card.range_start_ms !== null) {
+    const startStr = formatRecTime(card.range_start_ms);
+    if (card.range_end_ms !== undefined && card.range_end_ms !== null) {
+      const endStr = formatRecTime(card.range_end_ms);
+      if (endStr !== startStr) return `${startStr} – ${endStr}`;
+    }
+    return startStr;
+  }
+  return formatLocalClock(card.created_at);
+}
+
+function tailSnippet(text: string, maxLen = 72): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  return '…' + clean.slice(-maxLen);
+}
+
 export const AdvisorPanel: React.FC = () => {
   const {
     meeting,
@@ -18,6 +58,7 @@ export const AdvisorPanel: React.FC = () => {
     setAdvisorTab,
     setMeeting,
     setSettings,
+    highlightUtterance,
     pushToast,
   } = useMeetingStore();
 
@@ -25,6 +66,7 @@ export const AdvisorPanel: React.FC = () => {
   const [digestBusy, setDigestBusy] = useState(false);
   const [reviewBusy, setReviewBusy] = useState(false);
   const [streamingReview, setStreamingReview] = useState('');
+  const [reviewThinking, setReviewThinking] = useState('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   if (!meeting) return null;
@@ -71,15 +113,21 @@ export const AdvisorPanel: React.FC = () => {
   const handleGenerateReview = async () => {
     setReviewBusy(true);
     setStreamingReview('');
+    setReviewThinking('');
     try {
       let acc = '';
+      let thinkAcc = '';
       await api.streamReview(meeting.id, (evt) => {
-        if (evt.type === 'delta') {
+        if (evt.type === 'thinking') {
+          thinkAcc += String(evt.text || '');
+          setReviewThinking(thinkAcc);
+        } else if (evt.type === 'delta') {
           acc += String(evt.text || '');
           setStreamingReview(acc);
         } else if (evt.type === 'done') {
           const finalMd = String(evt.review_markdown || acc);
           setStreamingReview('');
+          setReviewThinking('');
           setMeeting({ ...meeting, review_markdown: finalMd });
         } else if (evt.type === 'error') {
           pushToast('error', String(evt.message || '生成复盘失败'));
@@ -89,6 +137,7 @@ export const AdvisorPanel: React.FC = () => {
       pushToast('error', (err as Error).message);
     } finally {
       setReviewBusy(false);
+      setReviewThinking('');
     }
   };
 
@@ -208,9 +257,18 @@ export const AdvisorPanel: React.FC = () => {
                     >
                       {card.topic_tag || '洞察'}
                     </span>
-                    <span className="font-mono-meta shrink-0 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                      {card.created_at.slice(11, 16)}
-                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const firstId = card.source_utterance_ids?.[0];
+                        if (firstId) highlightUtterance(firstId);
+                      }}
+                      title={`对应录音区间（覆盖 ${card.source_utterance_ids?.length || 0} 条发言 · 生成于 ${formatLocalClock(card.created_at)}），点击定位左侧原文`}
+                      className="tactile font-mono-meta shrink-0 rounded-[7px] bg-transparent px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-canvas)]"
+                      style={{ color: 'var(--ink-muted)' }}
+                    >
+                      {formatCardSpan(card)}
+                    </button>
                   </div>
 
                   <p className="text-[13.5px] leading-[1.68]" style={{ color: 'var(--ink-primary)' }}>
@@ -292,7 +350,12 @@ export const AdvisorPanel: React.FC = () => {
                 <div>
                   <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--ink-muted)' }}>
                     <span>当前议题</span>
-                    <span className="font-mono-meta">v{latestDigest.version}</span>
+                    <span className="font-mono-meta">
+                      {latestDigest.covered_end_ms !== undefined && latestDigest.covered_end_ms !== null
+                        ? `至 ${formatRecTime(latestDigest.covered_end_ms)} · `
+                        : ''}
+                      v{latestDigest.version}
+                    </span>
                   </div>
                   <p className="mt-1 text-[14.5px] font-semibold leading-snug" style={{ color: 'var(--ink-primary)' }}>
                     {latestDigest.current_topic}
@@ -412,11 +475,18 @@ export const AdvisorPanel: React.FC = () => {
               />
             ) : reviewBusy ? (
               <div
-                className="flex items-center justify-center gap-2 rounded-[16px] p-7 text-[13px]"
+                className="space-y-1.5 rounded-[16px] p-4"
                 style={{ background: 'var(--selected-fill)', color: 'var(--selected-ink)' }}
               >
-                <Loader2 size={14} className="animate-spin" />
-                <span>正在整理复盘...</span>
+                <div className="flex items-center gap-2 text-[12.5px] font-medium">
+                  <Loader2 size={13} className="animate-spin shrink-0" />
+                  <span>{reviewThinking ? '深度思考中…' : '正在整理复盘…'}</span>
+                </div>
+                {reviewThinking && (
+                  <p className="m-0 text-[11.5px] leading-relaxed opacity-75">
+                    {tailSnippet(reviewThinking, 96)}
+                  </p>
+                )}
               </div>
             ) : (
               <div

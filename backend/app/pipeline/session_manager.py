@@ -249,15 +249,14 @@ class ActiveRecordingSession:
                 )
             )
 
-        # Forward to STT via lightweight VAD gate (saves cost & improves silence stability)
+        # Forward to STT via gentle VAD gate (keeps speaker diarization embeddings continuous;
+        # do NOT force-finalize on silence so Soniox's own neural endpoint & diarization stay rock-solid)
         provider = self._stt_providers.get(pkt.channel)
         gate = self._vad_gates.get(pkt.channel)
         if provider and gate:
-            chunks_to_send, just_went_silent = gate.feed(pkt.pcm_f32, pkt.pcm16_bytes)
+            chunks_to_send, _just_went_silent = gate.feed(pkt.pcm_f32, pkt.pcm16_bytes)
             for chunk in chunks_to_send:
                 asyncio.create_task(provider.send_audio(chunk, timeline_ms=pkt.timeline_ms))
-            if just_went_silent:
-                asyncio.create_task(provider.finalize())
 
         # Push audio meter levels at ~15fps
         if now - self._level_emit_last >= 0.065:
