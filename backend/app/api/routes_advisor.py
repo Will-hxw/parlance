@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from urllib.parse import quote
 
@@ -9,6 +10,7 @@ from fastapi import APIRouter, HTTPException, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from app.audio.exporter import export_meeting_audio
 from app.deps import get_container
 
 router = APIRouter(prefix="/api", tags=["advisor"])
@@ -128,3 +130,44 @@ def api_export_meeting(meeting_id: str, format: str = "md"):
         media_type="text/markdown; charset=utf-8",
         headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
     )
+
+
+@router.get("/meetings/{meeting_id}/export/audio")
+async def api_export_meeting_audio(meeting_id: str):
+    c = get_container()
+    m = c.repo.get_meeting(meeting_id)
+    if not m:
+        raise HTTPException(status_code=404, detail="会议不存在")
+    res = await asyncio.to_thread(export_meeting_audio, c.repo, meeting_id, prefer_mp3=True)
+    if not res:
+        raise HTTPException(status_code=404, detail="本场会议暂无可导出的本地录音")
+    audio_bytes, ext, media_type = res
+    safe_title = (m["title"] or "meeting").replace("/", "_").replace("\\", "_")[:48]
+    filename = quote(f"{safe_title}_完整录音.{ext}")
+    return Response(
+        content=audio_bytes,
+        media_type=media_type,
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
+    )
+
+
+@router.post("/meetings/{meeting_id}/export/archive")
+async def api_export_meeting_archive(meeting_id: str, regenerate_summary: bool = False):
+    c = get_container()
+    m = c.repo.get_meeting(meeting_id)
+    if not m:
+        raise HTTPException(status_code=404, detail="会议不存在")
+    try:
+        if regenerate_summary:
+            await c.session_mgr.reviewer.generate_review(meeting_id)
+        zip_bytes, zip_name = await c.session_mgr.reviewer.export_archive_zip(
+            meeting_id, ensure_ai_summary=True
+        )
+        encoded = quote(zip_name)
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded}"},
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"打包导出失败：{exc}")

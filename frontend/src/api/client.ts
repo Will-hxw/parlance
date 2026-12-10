@@ -267,6 +267,30 @@ export const api = {
       }
     }
   },
+  async downloadArchiveZip(meetingId: string, filenameHint: string): Promise<void> {
+    const res = await fetch(`/api/meetings/${meetingId}/export/archive`, {
+      method: 'POST',
+    });
+    if (!res.ok) {
+      let msg = `打包导出失败 (HTTP ${res.status})`;
+      try {
+        const errJson = await res.json();
+        if (errJson?.detail) msg = String(errJson.detail);
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${filenameHint.replace(/[\\/:*?"<>|]/g, '_').slice(0, 48) || 'meeting'}_会议档案.zip`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.URL.revokeObjectURL(url);
+  },
 
   // Streaming copilot chat over SSE
   async streamChat(
@@ -302,7 +326,6 @@ export const api = {
       }
     }
   },
-
   // Settings & diagnostics
   getSettings: () =>
     request<{

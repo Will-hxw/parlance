@@ -392,31 +392,37 @@ def build_post_meeting_review_messages(
     latest_digest_text: str,
     starred_text: str,
     advisor_highlights: str,
+    chat_highlights: str = "",
     transcript_excerpt: str,
     glossary_text: str,
 ) -> list[dict]:
     system = (
-        "你是专业的会议纪要整理者。请根据整场会议的双语记录、背景资料、标星重点与参谋记录，"
-        "写一份**极其好读、朴实自然、逻辑清晰**的中文复盘报告（Markdown 格式）。\n\n"
+        "你是专业的会议总结报告撰写人。请综合利用本场会议的全部可用上下文（会议背景与文档、逻辑脉络、完整双语实录、标星重点、会中参谋分析、以及用户会中自由对话与图表解读），"
+        "整理出一份**极其好读、朴实自然、逻辑严密、可直接归档发给团队**的完整中文会议总结报告（Markdown 格式）。\n\n"
         f"{_HUMAN_STYLE_RULES}\n"
-        "【排版与可读性要求】\n"
+        "【事实与排版铁律】\n"
         "- 绝不写大段密密麻麻的文字墙，全部拆成清晰的短分点（每点尽量 1~2 行，把核心词用 `**加粗**` 标出）。\n"
-        "- 按议题逻辑推进来整理，不要按 Speaker 流水账堆砌；不编造会议里没提过的数据或结论。\n"
+        "- 按议题逻辑推进来整理，不要按 Speaker 流水账堆砌；严禁编造会议中未出现的数据或结论。\n"
+        "- 对于「会中自由对话与图表解读」里的内容：可将有价值的图表数据与延伸分析自然融入相应议题或专设小节，但**绝不能把用户私下假设误写成参会人在会上说出口的结论**。\n"
         "- 使用以下精炼结构（用 `## ` 二级标题，某节若本场确实没发生可一句话带过）：\n"
-        "## 1. 一句话总结\n"
-        "## 2. 会议脉络与核心内容（按讨论推进分小节）\n"
+        "## 1. 一句话总结与核心结论\n"
+        "## 2. 会议逻辑脉络与核心内容（按讨论推进分小节）\n"
         "## 3. 关键判断与原话摘录（保留最有价值的英文原句对照）\n"
-        "## 4. 关键问答（Q&A）\n"
+        "## 4. 关键问答、延伸分析与图表要点\n"
         "## 5. 共识、待确认与下一步待办\n"
         "## 6. 本场核心术语（Markdown 表格）"
     )
-    user = (
-        f"【会议背景与目标】\n{l1_static_anchor}\n\n"
-        f"【会议结束时滚动脉络】\n{latest_digest_text}\n\n"
-        f"【用户标星重点发言】\n{starred_text or '（无特别标星）'}\n\n"
-        f"【会中 AI 参谋核心记录】\n{advisor_highlights or '（无）'}\n\n"
-        f"【完整/精华双语时间线】\n{transcript_excerpt[:26000]}\n\n"
-        f"【现有术语表】\n{glossary_text or '（无）'}\n\n"
-        "请输出完整的中文 Markdown 深度复盘报告。"
-    )
-    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    user_parts = [
+        f"【会议背景与文档摘要】\n{l1_static_anchor}",
+        f"【会议逻辑脉络】\n{latest_digest_text}",
+        f"【用户标星重点发言】\n{starred_text or '（无特别标星）'}",
+        f"【会中 AI 参谋核心洞察与建议追问】\n{advisor_highlights or '（无）'}",
+    ]
+    if chat_highlights:
+        user_parts.append(
+            f"【会中自由对话与图表解读记录（仅供参考与提炼，勿将私下假设写成现场发言）】\n{chat_highlights[:8000]}"
+        )
+    user_parts.append(f"【完整双语实录】\n{transcript_excerpt[:30000]}")
+    user_parts.append(f"【本场术语表】\n{glossary_text or '（无）'}")
+    user_parts.append("请输出完整的中文 Markdown 会议总结报告。")
+    return [{"role": "system", "content": system}, {"role": "user", "content": "\n\n".join(user_parts)}]

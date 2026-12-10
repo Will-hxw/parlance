@@ -21,6 +21,9 @@ async def lifespan(app: FastAPI):
     setup_logging()
     ensure_data_dirs()
     c = get_container()
+    recovered = c.repo.recover_orphaned_recordings()
+    if recovered:
+        log_bus.emit("WARNING", "system", f"检测到 {recovered} 场未正常结束的录音会话，已安全切换为暂停状态")
     c.session_mgr.refiner.start()
     log_bus.emit("INFO", "system", "会议 AI 后端服务已启动，本地 SQLite WAL 与精译队列就绪")
     yield

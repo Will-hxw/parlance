@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { marked } from 'marked';
-import { Check, Copy, Download, Loader2, RefreshCw, Sparkles } from 'lucide-react';
+import { Check, Copy, Download, FileArchive, FileAudio, Loader2, RefreshCw, Sparkles } from 'lucide-react';
 import { api } from '../api/client';
 import { useMeetingStore } from '../stores/meetingStore';
 
@@ -65,6 +65,7 @@ export const AdvisorPanel: React.FC = () => {
   const [advisorBusy, setAdvisorBusy] = useState(false);
   const [digestBusy, setDigestBusy] = useState(false);
   const [reviewBusy, setReviewBusy] = useState(false);
+  const [archiveBusy, setArchiveBusy] = useState(false);
   const [streamingReview, setStreamingReview] = useState('');
   const [reviewThinking, setReviewThinking] = useState('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -138,6 +139,18 @@ export const AdvisorPanel: React.FC = () => {
     } finally {
       setReviewBusy(false);
       setReviewThinking('');
+    }
+  };
+
+  const handleDownloadArchive = async () => {
+    setArchiveBusy(true);
+    try {
+      await api.downloadArchiveZip(meeting.id, meeting.title);
+      pushToast('info', '完整档案 ZIP 已开始下载');
+    } catch (err) {
+      pushToast('error', (err as Error).message);
+    } finally {
+      setArchiveBusy(false);
     }
   };
 
@@ -521,28 +534,42 @@ export const AdvisorPanel: React.FC = () => {
         {/* TAB 3: Review & Export */}
         {advisorTab === 'review' && (
           <div className="space-y-3">
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 disabled={reviewBusy}
                 onClick={handleGenerateReview}
                 className="tactile btn-cta inline-flex h-8.5 items-center gap-1.5 rounded-[10px] px-3 text-[12.5px] font-medium"
               >
                 {reviewBusy ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
-                <span>{meeting.review_markdown ? '重新生成' : '生成复盘'}</span>
+                <span>{meeting.review_markdown ? '重新生成' : '生成总结'}</span>
               </button>
+
+              <button
+                disabled={archiveBusy || reviewBusy}
+                onClick={handleDownloadArchive}
+                title="一键打包：AI 综合总结报告 + 精美双语实录 + 会议信息与术语表 + 完整录音 MP3 + 原始背景文档与截图 + JSON"
+                className="tactile inline-flex h-8.5 items-center gap-1.5 rounded-[10px] px-3 text-[12.5px] font-medium"
+                style={{
+                  background: 'var(--selected-fill)',
+                  color: 'var(--selected-ink)',
+                }}
+              >
+                {archiveBusy ? <Loader2 size={13} className="animate-spin" /> : <FileArchive size={13} />}
+                <span>{archiveBusy ? '打包中…' : '打包 ZIP'}</span>
+              </button>
+
+              <a
+                href={`/api/meetings/${meeting.id}/export/audio`}
+                className="tactile btn-surface inline-flex h-8.5 items-center gap-1 rounded-[10px] px-2.5 text-[12px] font-medium no-underline"
+              >
+                <FileAudio size={12} /> MP3
+              </a>
 
               <a
                 href={`/api/meetings/${meeting.id}/export?format=md`}
                 className="tactile btn-surface inline-flex h-8.5 items-center gap-1 rounded-[10px] px-2.5 text-[12px] font-medium no-underline"
               >
-                <Download size={12} /> Markdown
-              </a>
-
-              <a
-                href={`/api/meetings/${meeting.id}/export?format=json`}
-                className="tactile btn-surface inline-flex h-8.5 items-center gap-1 rounded-[10px] px-2.5 text-[12px] font-medium no-underline"
-              >
-                <Download size={12} /> JSON
+                <Download size={12} /> MD
               </a>
             </div>
 

@@ -568,15 +568,40 @@ class MeetingSessionManager:
     async def pause_recording(self, meeting_id: str) -> None:
         if self._active_session and self._active_session.meeting_id == meeting_id:
             await self._active_session.pause()
+        else:
+            # Recover gracefully if meeting was stuck in 'recording' after a restart
+            m = self.repo.get_meeting(meeting_id)
+            if m and m.get("status") == "recording":
+                self.repo.update_meeting(meeting_id, status="paused")
 
     async def resume_recording(self, meeting_id: str) -> None:
         if self._active_session and self._active_session.meeting_id == meeting_id:
             await self._active_session.resume()
+        else:
+            # Seamlessly re-open audio & STT session when resuming a paused meeting after restart
+            m = self.repo.get_meeting(meeting_id)
+            if m:
+                prefs = self.settings_mgr.current.audio
+                await self.start_recording(
+                    meeting_id,
+                    mode=m.get("audio_mode") or prefs.default_mode or "dual",
+                    mic_device_index=prefs.mic_device_index,
+                    system_device_index=prefs.system_device_index,
+                    echo_guard_enabled=bool(m.get("echo_guard_enabled", prefs.echo_guard_enabled)),
+                )
 
     async def stop_recording(self, meeting_id: str) -> None:
         if self._active_session and self._active_session.meeting_id == meeting_id:
             await self._active_session.stop()
             self._active_session = None
+        else:
+            m = self.repo.get_meeting(meeting_id)
+            if m and m.get("status") in ("recording", "paused"):
+                self.repo.update_meeting(
+                    meeting_id,
+                    status="ended",
+                    ended_at=datetime.now(timezone.utc).isoformat(),
+                )
 
     def set_echo_guard(self, meeting_id: str, enabled: bool) -> None:
         if self._active_session and self._active_session.meeting_id == meeting_id:

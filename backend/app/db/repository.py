@@ -156,6 +156,18 @@ class MeetingRepository:
             conn.execute("DELETE FROM context_chunks_fts WHERE meeting_id = ?", (meeting_id,))
             conn.execute("DELETE FROM meetings WHERE id = ?", (meeting_id,))
 
+    def recover_orphaned_recordings(self) -> int:
+        """Reset stale 'recording' meetings to 'paused' on backend startup so UI never freezes."""
+        rows = self.db.query_all("SELECT id FROM meetings WHERE status = 'recording'")
+        if not rows:
+            return 0
+        now = _utc_now()
+        self.db.execute(
+            "UPDATE meetings SET status = 'paused', updated_at = ? WHERE status = 'recording'",
+            (now,),
+        )
+        return len(rows)
+
     def get_meeting_snapshot(self, meeting_id: str) -> dict[str, Any] | None:
         meeting = self.get_meeting(meeting_id)
         if not meeting:

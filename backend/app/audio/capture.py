@@ -212,13 +212,19 @@ class _SingleChannelStream:
 
         return np.zeros(FRAME_SAMPLES, dtype=np.float32)
 
-    def is_healthy(self) -> bool:
+    def is_healthy(self, check_callback_stall: bool = True) -> bool:
         if self._stream is None:
             return False
         try:
-            return bool(self._stream.is_active())
+            if not bool(self._stream.is_active()):
+                return False
         except Exception:
             return False
+        # Mic streams fire callbacks continuously even in silence; >6s without callback means zombie stream
+        if check_callback_stall and not self.is_loopback:
+            if (time.monotonic() - self.last_callback_ts) > 6.0:
+                return False
+        return True
 
     def close(self) -> None:
         if self._stream is not None:
@@ -320,7 +326,16 @@ class DualAudioCaptureEngine:
 
     def _notify(self, text: str) -> None:
         if self.on_notice:
-            self.loop.call_soon_threadsafe(self.on_notice, text)
+            try:
+                self.loop.call_soon_threadsafe(self.on_notice, text)
+            except RuntimeError:
+                pass
+
+    def _emit_packet(self, pkt: AudioChunkPacket) -> None:
+        try:
+            self.loop.call_soon_threadsafe(self.on_packet, pkt)
+        except RuntimeError:
+            pass
 
     def _run_loop(self, ready_evt: threading.Event, startup_error: list[Exception]) -> None:
         import pyaudiowpatch as pyaudio
@@ -390,7 +405,7 @@ class DualAudioCaptureEngine:
                         level=compute_level(sys_f32),
                         timeline_ms=cur_ts_ms,
                     )
-                    self.loop.call_soon_threadsafe(self.on_packet, pkt)
+                    self._emit_packet(pkt)
 
                 # 2. Process microphone stream (with optional echo ducking)
                 if mic_stream is not None:
@@ -412,39 +427,36 @@ class DualAudioCaptureEngine:
                         timeline_ms=cur_ts_ms,
                         echo_risk=echo_risk,
                     )
-                    self.loop.call_soon_threadsafe(self.on_packet, pkt)
+                    self._emit_packet(pkt)
 
-                # 3. Bluetooth / device hot-swap health watchdog every 2s
+                # 3. Bluetooth / device hot-swap & idle-stall health watchdog every 2s
                 now_mono = time.monotonic()
                 if now_mono - last_watchdog >= 2.0:
                     last_watchdog = now_mono
-                    if sys_stream is not None and not sys_stream.is_healthy():
-                        logger.warning("System loopback stream unhealthy, attempting auto-rebind...")
-                        sys_stream.close()
+                    sys_bad = sys_stream is not None and not sys_stream.is_healthy()
+                    mic_bad = mic_stream is not None and not mic_stream.is_healthy()
+                    if sys_bad or mic_bad:
+                        reason = "系统音频" if sys_bad else "麦克风"
+                        logger.warning("%s stream unhealthy/stalled, rebinding PortAudio safely...", reason)
+                        # CRITICAL: close ALL streams BEFORE terminating PortAudio to avoid deadlock!
+                        if mic_stream is not None:
+                            mic_stream.close()
+                        if sys_stream is not None:
+                            sys_stream.close()
                         try:
-                            pa.terminate()
-                            pa = pyaudio.PyAudio()
-                            sys_stream = _SingleChannelStream(pa, "system", None, is_loopback=True)
-                            new_name = sys_stream.open()
-                            self.active_devices["system"] = new_name
-                            self._notify(f"检测到播放设备切换（如蓝牙耳机模式变更），已自动重连系统音频：{new_name}")
-                            if mic_stream is not None:
-                                mic_stream.close()
-                                mic_stream = _SingleChannelStream(pa, "mic", self.mic_device_index, is_loopback=False)
+                            with PORTAUDIO_LOCK:
+                                pa.terminate()
+                                pa = pyaudio.PyAudio()
+                            if self.mode in ("system", "dual"):
+                                sys_stream = _SingleChannelStream(pa, "system", None if sys_bad else self.system_device_index, is_loopback=True)
+                                self.active_devices["system"] = sys_stream.open()
+                            if self.mode in ("mic", "dual"):
+                                mic_stream = _SingleChannelStream(pa, "mic", None if mic_bad else self.mic_device_index, is_loopback=False)
                                 self.active_devices["mic"] = mic_stream.open()
+                            self._notify(f"检测到{reason}设备静默挂起或切换，已自动无感重连")
                         except Exception as re_err:
-                            logger.error("Failed to rebind system loopback: %s", re_err)
-                            self._notify(f"系统音频设备断开，自动重连失败：{re_err}")
-                    elif mic_stream is not None and not mic_stream.is_healthy():
-                        logger.warning("Mic stream unhealthy, attempting auto-rebind...")
-                        mic_stream.close()
-                        try:
-                            mic_stream = _SingleChannelStream(pa, "mic", None, is_loopback=False)
-                            new_name = mic_stream.open()
-                            self.active_devices["mic"] = new_name
-                            self._notify(f"麦克风已自动重连：{new_name}")
-                        except Exception as re_err:
-                            logger.error("Failed to rebind mic: %s", re_err)
+                            logger.error("Failed to rebind audio devices: %s", re_err)
+                            self._notify(f"{reason}设备断开，自动重连失败：{re_err}")
         finally:
             if mic_stream:
                 mic_stream.close()
