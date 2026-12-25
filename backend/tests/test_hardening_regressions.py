@@ -360,3 +360,73 @@ def test_audio_timeline_mapper_eliminates_vad_silence_and_reconnect_drift():
     for i in range(50):
         mapper.record_sent(900_000 + i * 40, len(pcm))
     assert mapper.map_to_wav_ms(1200) == 901_200
+
+
+def test_soniox_websocket_auth_uses_header_only_without_payload_api_key(monkeypatch):
+    import asyncio
+    import json
+    from app.stt import soniox as soniox_mod
+    from app.stt.base import STTSessionConfig
+
+    captured: list[dict] = []
+
+    class FakeWS:
+        def __init__(self, url: str, kwargs: dict):
+            self.record = {"url": url, "kwargs": kwargs, "sent": []}
+            captured.append(self.record)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def send(self, data):
+            self.record["sent"].append(data)
+
+        async def recv(self):
+            return json.dumps({"tokens": [], "finished": True})
+
+        async def close(self):
+            return None
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise StopAsyncIteration
+
+    def fake_connect(url: str, **kwargs):
+        return FakeWS(url, kwargs)
+
+    monkeypatch.setattr(soniox_mod.websockets, "connect", fake_connect)
+
+    cfg = STTSessionConfig(
+        api_key="  snx_test_secret_key  ",
+        model="stt-rt-v6",
+        channel="mic",
+    )
+
+    # 1. Verify test_soniox_connection sends Authorization header and omits api_key from first message
+    res = asyncio.run(soniox_mod.test_soniox_connection(cfg))
+    assert res["ok"] is True
+    assert len(captured) == 1
+    assert captured[0]["kwargs"]["additional_headers"] == {"Authorization": "Bearer snx_test_secret_key"}
+    first_test_payload = json.loads(captured[0]["sent"][0])
+    assert "api_key" not in first_test_payload
+    assert first_test_payload["model"] == "stt-rt-v6"
+
+    # 2. Verify SonioxRealtimeProvider sends Authorization header and omits api_key from init_payload
+    async def run_realtime():
+        provider = soniox_mod.SonioxRealtimeProvider()
+        await provider.connect(cfg)
+        await asyncio.wait_for(provider._connected_evt.wait(), timeout=2.0)
+        await provider.close()
+
+    asyncio.run(run_realtime())
+    assert len(captured) >= 2
+    rt_record = captured[1]
+    assert rt_record["kwargs"]["additional_headers"] == {"Authorization": "Bearer snx_test_secret_key"}
+    first_rt_payload = json.loads(rt_record["sent"][0])
+    assert "api_key" not in first_rt_payload
+    assert first_rt_payload["model"] == "stt-rt-v6"

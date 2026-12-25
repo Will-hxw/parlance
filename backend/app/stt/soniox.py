@@ -173,7 +173,6 @@ class SonioxRealtimeProvider(STTProvider):
                     self._drain_audio_queue()
                     self._timeline_mapper.reset()
                     init_payload: dict[str, Any] = {
-                        "api_key": cfg.api_key.strip(),
                         "model": cfg.model or "stt-rt-v6",
                         "audio_format": "pcm_s16le",
                         "sample_rate": 16000,
@@ -522,7 +521,6 @@ async def test_soniox_connection(config: STTSessionConfig) -> dict[str, Any]:
             await ws.send(
                 json.dumps(
                     {
-                        "api_key": config.api_key.strip(),
                         "model": config.model or "stt-rt-v6",
                         "audio_format": "pcm_s16le",
                         "sample_rate": 16000,
